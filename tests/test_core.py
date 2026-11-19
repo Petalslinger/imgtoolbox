@@ -12,7 +12,6 @@ import unittest
 import uuid
 from datetime import datetime
 from pathlib import Path
-from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -29,9 +28,12 @@ def write_image(
     color: object = "red",
     mode: str = "RGB",
     exif: Image.Exif | None = None,
+    image_format: str | None = None,
 ) -> Path:
     image = Image.new(mode, size, color)
     kwargs = {"exif": exif.tobytes()} if exif is not None else {}
+    if image_format:
+        kwargs["format"] = image_format
     image.save(path, **kwargs)
     return path
 
@@ -54,10 +56,7 @@ def photo_at(
 
 def tearDownModule() -> None:
     base = ROOT / ".test-tmp"
-    try:
-        base.rmdir()
-    except OSError:
-        pass
+    shutil.rmtree(base, True)
 
 
 class TempDirTestCase(unittest.TestCase):
@@ -70,386 +69,314 @@ class TempDirTestCase(unittest.TestCase):
         self.tmp.mkdir()
         self.addCleanup(shutil.rmtree, self.tmp, True)
 
-
-class NamingTests(TempDirTestCase):
-    def test_render_known_tokens(self) -> None:
-        photo = photo_at("a.png", 800, 600)
-        self.assertEqual(
-            core.render_template("IMG_{n:000}{ext}", photo, 7),
-            "IMG_007.png")
-        self.assertEqual(
-            core.render_template("{name}-{w}x{h}", photo, 1), "a-800x600")
-        self.assertEqual(
-            core.render_template("{N:03d}", photo, 7), "007")
-
-    def test_render_unknown_token_kept(self) -> None:
-        photo = photo_at()
-        self.assertEqual(
-            core.render_template("{foo}{n}", photo, 1), "{foo}1")
-
-    def test_date_formats(self) -> None:
-        photo = photo_at(modified=datetime(2024, 10, 24, 16, 5, 9))
-        self.assertEqual(
-            core.render_template("{date:%Y-%m-%d_%H%M%S}", photo, 1),
-            "2024-10-24_160509")
-        self.assertEqual(
-            core.render_template("{date:yyyy.MM.dd}", photo, 1),
-            "2024.10.24")
-
-    def test_exifdate_falls_back_to_modified(self) -> None:
-        modified = datetime(2024, 1, 1)
-        with_taken = photo_at(modified=modified,
-                              taken=datetime(2023, 2, 3))
-        without = photo_at(modified=modified)
-        self.assertEqual(
-            core.render_template("{exifdate:yyyyMMdd}", with_taken, 1),
-            "20230203")
-        self.assertEqual(
-            core.render_template("{exifdate:yyyyMMdd}", without, 1),
-            "20240101")
-
-    def test_index_formats(self) -> None:
-        self.assertEqual(core.format_index(7, None), "7")
-        self.assertEqual(core.format_index(7, "000"), "007")
-        self.assertEqual(core.format_index(7, "03d"), "007")
-        with self.assertRaises(ValueError):
-            core.format_index(7, "abc")
-
-    def test_output_stem_preserves_non_image_dots(self) -> None:
-        self.assertEqual(
-            core.output_stem("a_2024.10.24"), "a_2024.10.24")
-        self.assertEqual(core.output_stem("IMG_001.JPG"), "IMG_001")
-        self.assertEqual(core.output_stem("a.tar.gz"), "a.tar.gz")
-
-    def test_target_filename_uses_output_format(self) -> None:
-        self.assertEqual(
-            core.target_filename("IMG_{x}", ".jpg", "keep"), "IMG_{x}.jpg")
-        self.assertEqual(
-            core.target_filename("photo.png", ".png", "jpeg"), "photo.jpg")
-        self.assertEqual(
-            core.target_filename("photo.jpeg", ".jpeg", "keep"), "photo.jpg")
-        self.assertEqual(
-            core.target_filename("IMG_1", ".jpg", "png"), "IMG_1.png")
-
-    def test_choose_format(self) -> None:
-        self.assertEqual(core.choose_format(".png", "keep"), "png")
-        self.assertEqual(core.choose_format(".jpg", "keep"), "jpeg")
-        self.assertEqual(core.choose_format(".jpeg", "keep"), "jpeg")
-        self.assertEqual(core.choose_format(".png", "jpeg"), "jpeg")
-        self.assertEqual(core.choose_format(".jpg", "png"), "png")
-        self.assertEqual(core.choose_format(".jpg", "unknown"), "jpeg")
-
-
-class TemplateValidationTests(TempDirTestCase):
-    def test_empty(self) -> None:
-        self.assertTrue(core.validate_template(""))
-
-    def test_requires_placeholder(self) -> None:
-        self.assertTrue(core.validate_template("photo"))
-
-    def test_unknown_token(self) -> None:
-        errors = core.validate_template("{foo}")
-        self.assertTrue(any("未知占位符" in error for error in errors))
-
-    def test_stray_brace(self) -> None:
-        self.assertTrue(core.validate_template("{name}{ext"))
-
-    def test_ext_must_be_last(self) -> None:
-        errors = core.validate_template("{ext}_{name}")
-        self.assertTrue(any("末尾" in error for error in errors))
-
-    def test_ext_only(self) -> None:
-        errors = core.validate_template("{ext}")
-        self.assertTrue(any("文件名" in error for error in errors))
-
-    def test_duplicate_ext(self) -> None:
-        errors = core.validate_template("{name}{ext}{ext}")
-        self.assertTrue(any("一次" in error for error in errors))
-
-    def test_bad_index_format(self) -> None:
-        errors = core.validate_template("IMG_{n:abc}")
-        self.assertTrue(any("序号格式" in error for error in errors))
-
-    def test_valid_templates(self) -> None:
-        for pattern in (
-            core.DEFAULT_TEMPLATE,
-            "{name}{ext}",
-            "{date:%Y%m%d}_{n:03d}{ext}",
-            "照片_{n}{ext}",
-        ):
-            self.assertEqual(core.validate_template(pattern), [], pattern)
-
-
-class FilenameValidationTests(TempDirTestCase):
-    def test_reserved_names(self) -> None:
-        for name in ("CON", "con.jpg", "NUL.txt", "COM1.jpg", "LPT9.png"):
-            self.assertIsNotNone(core.validate_filename(name), name)
-
-    def test_invalid_characters(self) -> None:
-        for name in ("a/b.jpg", "a\\b.jpg", "a:b.jpg", "a?.jpg", "a<.jpg"):
-            self.assertIsNotNone(core.validate_filename(name), name)
-
-    def test_trailing_space_or_dot(self) -> None:
-        self.assertIsNotNone(core.validate_filename("a.jpg "))
-        self.assertIsNotNone(core.validate_filename("a.jpg."))
-
-    def test_empty_and_dot_only(self) -> None:
-        self.assertIsNotNone(core.validate_filename(""))
-        self.assertIsNotNone(core.validate_filename("..."))
-        self.assertIsNotNone(core.validate_filename("   "))
-
-    def test_too_long(self) -> None:
-        self.assertIsNotNone(core.validate_filename("a" * 256 + ".jpg"))
-
-    def test_unicode_ok(self) -> None:
-        self.assertIsNone(core.validate_filename("照片_001.jpg"))
-
-
-class ScanAndMetadataTests(TempDirTestCase):
-    def test_collect_images_filters_and_dedupes(self) -> None:
-        nested = self.tmp / "nested"
-        nested.mkdir()
-        first = write_image(self.tmp / "a.jpg")
-        second = write_image(nested / "b.PNG")
-        (self.tmp / "note.txt").write_text("x", encoding="utf-8")
-
-        found = core.collect_images([self.tmp, first])
-        self.assertEqual(found, [first, second])
-
-    def test_collect_images_skips_handled_outputs(self) -> None:
-        shots = self.tmp / "shots"
-        shots.mkdir()
-        source = write_image(shots / "a.jpg")
-        handled = shots / "handled"
-        handled.mkdir()
-        output = write_image(handled / "a_handled.jpg")
-
-        self.assertEqual(core.collect_images([shots]), [source])
-        # 直接选中 handled 本身时仍然可以导入
-        self.assertEqual(core.collect_images([handled]), [output])
-
-    def test_collect_images_stop(self) -> None:
-        write_image(self.tmp / "a.jpg")
-        self.assertEqual(
-            core.collect_images([self.tmp], should_stop=lambda: True), [])
-
-    def test_read_photo_orientation_and_taken(self) -> None:
-        exif = Image.Exif()
-        exif[core.EXIF_ORIENTATION] = 6
-        exif[core.EXIF_DATETIME_ORIGINAL] = "2023:01:02 03:04:05"
-        path = write_image(
-            self.tmp / "rot.jpg", (40, 20), "blue", exif=exif)
-
-        photo = core.read_photo(path)
-        self.assertEqual((photo.width, photo.height), (20, 40))
-        self.assertEqual(photo.taken, datetime(2023, 1, 2, 3, 4, 5))
-
-    def test_read_photo_png_does_not_decode_pixels(self) -> None:
-        """PNG 读元数据不能触发 getexif/load，否则大截图会整图解码。"""
-        exif = Image.Exif()
-        exif[core.EXIF_ORIENTATION] = 6
-        exif[core.EXIF_DATETIME_ORIGINAL] = "2023:01:02 03:04:05"
-        path = write_image(
-            self.tmp / "shot.png", (40, 20), "blue", exif=exif)
-
-        with (
-            mock.patch.object(
-                Image.Image, "load",
-                side_effect=AssertionError("reading metadata decoded pixels")),
-            mock.patch.object(
-                Image.Image, "getexif",
-                side_effect=AssertionError("PNG metadata used getexif")),
-        ):
-            photo = core.read_photo(path)
-
-        self.assertEqual((photo.width, photo.height), (20, 40))
-        self.assertEqual(photo.taken, datetime(2023, 1, 2, 3, 4, 5))
-
-    def test_read_photo_corrupt(self) -> None:
-        path = self.tmp / "bad.jpg"
-        path.write_text("not an image", encoding="utf-8")
-        photo = core.read_photo(path)
-        self.assertEqual((photo.width, photo.height), (0, 0))
-
-    def test_parse_exif_datetime(self) -> None:
-        self.assertEqual(
-            core.parse_exif_datetime("2020:12:31 23:59:58"),
-            datetime(2020, 12, 31, 23, 59, 58))
-        self.assertIsNone(core.parse_exif_datetime("2020-13-99 99:99:99"))
-        self.assertIsNone(core.parse_exif_datetime(None))
-
-    def test_oriented_size(self) -> None:
-        self.assertEqual(core.oriented_size(40, 20, 1), (40, 20))
-        self.assertEqual(core.oriented_size(40, 20, 6), (20, 40))
-        self.assertEqual(core.oriented_size(40, 20, 8), (20, 40))
-
-
-class PlanningTests(TempDirTestCase):
-    def _photos(self, *names: str) -> list[core.Photo]:
+    def photos(self, *names: str) -> list[core.Photo]:
         return [
             core.read_photo(write_image(self.tmp / name))
             for name in names
         ]
 
-    def test_basic_plan_uses_target_paths(self) -> None:
-        photos = self._photos("a.jpg", "b.jpg")
-        out = self.tmp / "out"
-        plan = core.plan_outputs(
-            photos, "IMG_{n:000}{ext}", start_index=3,
-            out_dir=out, out_format="keep")
-        self.assertEqual([item.target.name for item in plan],
-                         ["IMG_003.jpg", "IMG_004.jpg"])
-        self.assertTrue(all(item.ok for item in plan))
+    def assertNoTemps(self, folder: Path) -> None:
+        leftovers = [
+            path.name for path in folder.iterdir()
+            if path.name.startswith(".imgtoolbox-")
+        ]
+        self.assertEqual(leftovers, [])
 
-    def test_default_output_is_handled_beside_each_source(self) -> None:
-        first_dir = self.tmp / "one"
-        second_dir = self.tmp / "two"
-        first_dir.mkdir()
-        second_dir.mkdir()
-        first = write_image(first_dir / "a.jpg")
-        second = write_image(second_dir / "b.jpg")
-        photos = [core.read_photo(first), core.read_photo(second)]
 
-        plan = core.plan_outputs(photos, "{name}{ext}")
-        targets = {item.photo.path.name: item.target for item in plan}
-        self.assertEqual(targets["a.jpg"], first_dir / "handled" / "a.jpg")
-        self.assertEqual(targets["b.jpg"], second_dir / "handled" / "b.jpg")
-        self.assertTrue(all(item.ok for item in plan))
+class RenameRuleTests(TempDirTestCase):
+    def test_no_rules_keeps_name(self) -> None:
+        self.assertEqual(
+            core.apply_rename_rules("IMG_001", 0, 3, core.RenameRule()),
+            "IMG_001")
 
-    def test_dotted_date_is_not_truncated(self) -> None:
-        photo = core.Photo(
-            path=self.tmp / "x.jpg", width=100, height=80, taken=None,
-            modified=datetime(2024, 10, 24))
-        for pattern in ("IMG_{date:%Y.%m.%d}{ext}",
-                        "IMG_{date:%Y.%m.%d}"):
-            plan = core.plan_outputs(
-                [photo], pattern, out_dir=self.tmp / "out")
-            # 两个模板都应生成 IMG_2024.10.24.jpg：
-            # 不能把 2024.10.24 当成扩展名截成 2024.10
-            self.assertEqual(
-                plan[0].target.name, "IMG_2024.10.24.jpg", pattern)
+    def test_literal_replace_case_sensitive(self) -> None:
+        rule = core.RenameRule(
+            replace_on=True, find="IMG", replace_with="PHOTO",
+            case_sensitive=True)
+        self.assertEqual(
+            core.apply_rename_rules("IMG_001_img", 0, 1, rule),
+            "PHOTO_001_img")
 
-    def test_existing_target_uses_format_suffix(self) -> None:
-        photos = self._photos("a.jpg")
-        out = self.tmp / "out"
-        out.mkdir()
-        write_image(out / "IMG_001.png")
-        plan = core.plan_outputs(
-            photos, "IMG_{n:000}{ext}", out_dir=out, out_format="png")
-        self.assertEqual(plan[0].target.name, "IMG_001.png")
-        self.assertEqual(plan[0].status, core.STATUS_EXISTS)
+    def test_literal_replace_case_insensitive(self) -> None:
+        rule = core.RenameRule(
+            replace_on=True, find="img", replace_with="x")
+        self.assertEqual(
+            core.apply_rename_rules("IMG_001_img", 0, 1, rule),
+            "x_001_x")
 
-        plan = core.plan_outputs(
-            photos, "IMG_{n:000}{ext}", out_dir=out,
-            out_format="png", overwrite=True)
+    def test_regex_replace(self) -> None:
+        rule = core.RenameRule(
+            replace_on=True, use_regex=True,
+            find=r"(\d+)", replace_with=r"num_\1")
+        self.assertEqual(
+            core.apply_rename_rules("IMG_001", 0, 1, rule), "IMG_num_001")
+
+    def test_prefix(self) -> None:
+        rule = core.RenameRule(prefix_on=True, prefix="out_")
+        self.assertEqual(
+            core.apply_rename_rules("a", 0, 1, rule), "out_a")
+
+    def test_number_suffix_ascending(self) -> None:
+        rule = core.RenameRule(
+            number_on=True, start_at=5, step_by=2, pad_to=3,
+            number_pos="suffix", number_order="asc", number_sep="_")
+        self.assertEqual(
+            core.apply_rename_rules("pic", 0, 3, rule), "pic_005")
+        self.assertEqual(
+            core.apply_rename_rules("pic", 1, 3, rule), "pic_007")
+        self.assertEqual(
+            core.apply_rename_rules("pic", 2, 3, rule), "pic_009")
+
+    def test_number_prefix_descending(self) -> None:
+        rule = core.RenameRule(
+            number_on=True, start_at=1, step_by=1, pad_to=2,
+            number_pos="prefix", number_order="desc", number_sep="-")
+        self.assertEqual(
+            core.apply_rename_rules("pic", 0, 3, rule), "03-pic")
+        self.assertEqual(
+            core.apply_rename_rules("pic", 2, 3, rule), "01-pic")
+
+    def test_rules_apply_in_order(self) -> None:
+        rule = core.RenameRule(
+            replace_on=True, find="a", replace_with="b",
+            prefix_on=True, prefix="x_",
+            number_on=True, number_pos="suffix", number_sep="")
+        self.assertEqual(
+            core.apply_rename_rules("a", 0, 2, rule), "x_b001")
+
+    def test_validate_rule(self) -> None:
+        self.assertEqual(core.validate_rename_rule(core.RenameRule()), [])
+        errors = core.validate_rename_rule(core.RenameRule(
+            replace_on=True, use_regex=True, find="(", replace_with="x"))
+        self.assertTrue(any("正则" in error for error in errors))
+        errors = core.validate_rename_rule(core.RenameRule(
+            number_on=True, pad_to=20))
+        self.assertTrue(any("补零" in error for error in errors))
+        errors = core.validate_rename_rule(core.RenameRule(
+            number_on=True, step_by=0))
+        self.assertTrue(any("步长" in error for error in errors))
+
+    def test_natural_and_lex_sort(self) -> None:
+        photos = [photo_at("10.jpg"), photo_at("2.jpg"), photo_at("a.jpg")]
+        names = [photo.path.name for photo in
+                 core.sort_photos(photos, "name")]
+        self.assertEqual(names, ["2.jpg", "10.jpg", "a.jpg"])
+        names = [photo.path.name for photo in
+                 core.sort_photos(photos, "lex", descending=True)]
+        self.assertEqual(names, ["a.jpg", "2.jpg", "10.jpg"])
+
+
+class RenamePlanTests(TempDirTestCase):
+    def test_plan_in_place(self) -> None:
+        photos = self.photos("a.jpg", "b.jpg")
+        rule = core.RenameRule(prefix_on=True, prefix="x_")
+        plan = core.plan_rename(photos, rule)
+        self.assertEqual(
+            [item.new_name for item in plan], ["x_a.jpg", "x_b.jpg"])
+        self.assertEqual(
+            [item.target for item in plan],
+            [self.tmp / "x_a.jpg", self.tmp / "x_b.jpg"])
+        self.assertTrue(all(item.actionable for item in plan))
+
+    def test_plan_skips_unchanged(self) -> None:
+        photos = self.photos("a.jpg")
+        plan = core.plan_rename(photos, core.RenameRule())
+        self.assertEqual(plan[0].status, core.STATUS_SKIP)
         self.assertTrue(plan[0].ok)
 
-    def test_duplicate_targets_conflict(self) -> None:
-        photos = self._photos("a.jpg", "b.jpg")
-        plan = core.plan_outputs(
-            photos, "same{ext}", out_dir=self.tmp / "out")
+    def test_duplicate_targets_are_blocked(self) -> None:
+        photos = self.photos("a.jpg", "b.jpg")
+        rule = core.RenameRule(
+            replace_on=True, use_regex=True,
+            find=".*", replace_with="same")
+        plan = core.plan_rename(photos, rule)
         self.assertEqual({item.status for item in plan},
                          {core.STATUS_CONFLICT})
 
-    def test_same_source_is_blocked(self) -> None:
-        photos = self._photos("a.jpg", "b.jpg")
-        plan = core.plan_outputs(
-            photos, "{name}{ext}", out_dir=self.tmp)
-        self.assertEqual({item.status for item in plan},
-                         {core.STATUS_SAME_SOURCE})
+    def test_existing_target_is_blocked(self) -> None:
+        photos = self.photos("a.jpg")
+        write_image(self.tmp / "z.jpg")
+        rule = core.RenameRule(
+            replace_on=True, find="a", replace_with="z")
+        plan = core.plan_rename(photos, rule)
+        self.assertEqual(plan[0].status, core.STATUS_EXISTS)
+        self.assertTrue((self.tmp / "z.jpg").exists())
 
-    def test_target_collides_with_other_source(self) -> None:
-        photos = self._photos("a.jpg", "b.jpg")
-        plan = core.plan_outputs(
-            photos, "b{ext}", out_dir=self.tmp)
-        # 两个源都映射到 b.jpg：先判重名，两个都会被拦下
-        self.assertEqual({item.status for item in plan},
-                         {core.STATUS_CONFLICT})
+    def test_target_is_unchanged_batch_source_is_blocked(self) -> None:
+        photos = self.photos("a.jpg", "b.jpg")
+        # a → b；但 b 自己不需要改名，不会让出目标位置
+        rule = core.RenameRule(
+            replace_on=True, find="a", replace_with="b")
+        plan = core.plan_rename(photos, rule)
+        self.assertEqual(plan[0].status, core.STATUS_EXISTS)
+        self.assertEqual(plan[1].status, core.STATUS_SKIP)
 
-    def test_invalid_filename_marks_item(self) -> None:
-        photos = self._photos("a.jpg")
-        plan = core.plan_outputs(
-            photos, "{date:%Y/%m/%d}{ext}", out_dir=self.tmp / "out")
+    def test_invalid_name_is_blocked(self) -> None:
+        photos = self.photos("a.jpg")
+        rule = core.RenameRule(prefix_on=True, prefix="a/b")
+        plan = core.plan_rename(photos, rule)
         self.assertEqual(plan[0].status, core.STATUS_INVALID)
 
-    def test_unreadable_image_marks_item(self) -> None:
-        path = self.tmp / "bad.jpg"
-        path.write_text("nope", encoding="utf-8")
-        photo = core.read_photo(path)
-        plan = core.plan_outputs(
-            [photo], "IMG_{n}{ext}", out_dir=self.tmp / "out")
-        self.assertEqual(plan[0].status, core.STATUS_UNREADABLE)
+    def test_case_only_rename_is_allowed(self) -> None:
+        photos = self.photos("photo.jpg")
+        rule = core.RenameRule(
+            replace_on=True, find="photo", replace_with="PHOTO",
+            case_sensitive=True)
+        plan = core.plan_rename(photos, rule)
+        self.assertEqual(plan[0].status, core.STATUS_OK)
+        self.assertTrue(plan[0].changed)
 
-    def test_natural_sort(self) -> None:
-        photos = self._photos("10.jpg", "2.jpg")
+    def test_folder_copy_plan(self) -> None:
+        photos = self.photos("a.jpg")
         out = self.tmp / "out"
-        plan = core.plan_outputs(
-            photos, "{n:000}{ext}", out_dir=out)
-        self.assertEqual(
-            [(item.photo.path.name, item.target.name) for item in plan],
-            [("2.jpg", "001.jpg"), ("10.jpg", "002.jpg")])
+        rule = core.RenameRule(prefix_on=True, prefix="x_")
+        plan = core.plan_rename(photos, rule, in_place=False, out_dir=out)
+        self.assertEqual(plan[0].target, out / "x_a.jpg")
+        self.assertTrue(plan[0].actionable)
 
-    def test_taken_sort(self) -> None:
-        early = photo_at("early.jpg", taken=datetime(2020, 1, 1))
-        late = photo_at("late.jpg", taken=datetime(2021, 1, 1))
-        plan = core.plan_outputs(
-            [late, early], "{n}{ext}", sort_mode="taken",
-            out_dir=self.tmp / "out")
-        self.assertEqual([item.photo.path.name for item in plan],
-                         ["early.jpg", "late.jpg"])
+    def test_folder_copy_existing_needs_overwrite(self) -> None:
+        photos = self.photos("a.jpg")
+        out = self.tmp / "out"
+        out.mkdir()
+        write_image(out / "x_a.jpg")
+        rule = core.RenameRule(prefix_on=True, prefix="x_")
+        plan = core.plan_rename(photos, rule, in_place=False, out_dir=out)
+        self.assertEqual(plan[0].status, core.STATUS_EXISTS)
+        plan = core.plan_rename(
+            photos, rule, in_place=False, out_dir=out, overwrite=True)
+        self.assertTrue(plan[0].actionable)
 
     def test_plan_counts(self) -> None:
-        photos = self._photos("a.jpg", "b.jpg")
-        plan = core.plan_outputs(
-            photos, "same{ext}", out_dir=self.tmp / "out")
-        self.assertEqual(core.plan_counts(plan), (0, 2))
-
-    def test_negative_start_rejected(self) -> None:
-        with self.assertRaises(ValueError):
-            core.plan_outputs(
-                [photo_at()], "{n}", start_index=-1,
-                out_dir=self.tmp / "out")
+        photos = self.photos("a.jpg", "b.jpg")
+        plan = core.plan_rename(
+            photos, core.RenameRule(prefix_on=True, prefix="x_"))
+        self.assertEqual(core.plan_counts(plan), (2, 0))
 
 
-class ResizeMathTests(TempDirTestCase):
-    def test_width_landscape(self) -> None:
+class RenameExecuteTests(TempDirTestCase):
+    def test_execute_rename_in_place(self) -> None:
+        photos = self.photos("a.jpg", "b.jpg")
+        rule = core.RenameRule(prefix_on=True, prefix="x_")
+        plan = core.plan_rename(photos, rule)
+        results = core.execute_rename(plan, in_place=True)
+        self.assertTrue(all(result.ok for result in results))
+        self.assertFalse((self.tmp / "a.jpg").exists())
+        self.assertTrue((self.tmp / "x_a.jpg").exists())
+        self.assertTrue((self.tmp / "x_b.jpg").exists())
+        self.assertNoTemps(self.tmp)
+
+    def test_execute_swap_uses_two_phase(self) -> None:
+        first = write_image(self.tmp / "a.jpg", color="red")
+        second = write_image(self.tmp / "b.jpg", color="blue")
+        photos = [core.read_photo(first), core.read_photo(second)]
+        items = [
+            core.PlanItem(
+                photo=photos[0], target=self.tmp / "b.jpg",
+                new_name="b.jpg", changed=True),
+            core.PlanItem(
+                photo=photos[1], target=self.tmp / "a.jpg",
+                new_name="a.jpg", changed=True),
+        ]
+        results = core.execute_rename(items, in_place=True)
+        self.assertTrue(all(result.ok for result in results))
+        with Image.open(self.tmp / "a.jpg") as image:
+            self.assertGreater(image.getpixel((1, 1))[2], 200)   # blue
+        with Image.open(self.tmp / "b.jpg") as image:
+            self.assertGreater(image.getpixel((1, 1))[0], 200)   # red
+        self.assertNoTemps(self.tmp)
+
+    def test_execute_chain(self) -> None:
+        first = write_image(self.tmp / "a.jpg", color="red")
+        second = write_image(self.tmp / "b.jpg", color="blue")
+        photos = [core.read_photo(first), core.read_photo(second)]
+        items = [
+            core.PlanItem(
+                photo=photos[0], target=self.tmp / "b.jpg",
+                new_name="b.jpg", changed=True),
+            core.PlanItem(
+                photo=photos[1], target=self.tmp / "c.jpg",
+                new_name="c.jpg", changed=True),
+        ]
+        results = core.execute_rename(items, in_place=True)
+        self.assertTrue(all(result.ok for result in results))
+        self.assertFalse((self.tmp / "a.jpg").exists())
+        with Image.open(self.tmp / "b.jpg") as image:
+            self.assertGreater(image.getpixel((1, 1))[0], 200)   # red
+        with Image.open(self.tmp / "c.jpg") as image:
+            self.assertGreater(image.getpixel((1, 1))[2], 200)   # blue
+
+    def test_execute_case_only_rename(self) -> None:
+        self.photos("photo.jpg")
+        photos = [core.read_photo(self.tmp / "photo.jpg")]
+        rule = core.RenameRule(
+            replace_on=True, find="photo", replace_with="PHOTO",
+            case_sensitive=True)
+        plan = core.plan_rename(photos, rule)
+        results = core.execute_rename(plan, in_place=True)
+        self.assertTrue(results[0].ok)
+        self.assertIn("PHOTO.jpg",
+                      [path.name for path in self.tmp.iterdir()])
+
+    def test_execute_copy_keeps_source(self) -> None:
+        photos = self.photos("a.jpg")
+        out = self.tmp / "out"
+        rule = core.RenameRule(prefix_on=True, prefix="x_")
+        plan = core.plan_rename(photos, rule, in_place=False, out_dir=out)
+        results = core.execute_rename(
+            plan, in_place=False, overwrite=False)
+        self.assertTrue(results[0].ok)
+        self.assertTrue((self.tmp / "a.jpg").exists())
+        self.assertTrue((out / "x_a.jpg").exists())
+
+    def test_cancel_before_start_changes_nothing(self) -> None:
+        photos = self.photos("a.jpg")
+        rule = core.RenameRule(prefix_on=True, prefix="x_")
+        plan = core.plan_rename(photos, rule)
+        with self.assertRaises(core.JobCancelled):
+            core.execute_rename(
+                plan, in_place=True, should_stop=lambda: True)
+        self.assertTrue((self.tmp / "a.jpg").exists())
+        self.assertFalse((self.tmp / "x_a.jpg").exists())
+
+    def test_execute_rename_refuses_unrelated_target(self) -> None:
+        photos = self.photos("a.jpg")
+        target = write_image(self.tmp / "x_a.jpg")
+        items = [core.PlanItem(
+            photo=photos[0], target=target,
+            new_name="x_a.jpg", changed=True)]
+        with self.assertRaises(core.ImageToolboxError):
+            core.execute_rename(items, in_place=True)
+        self.assertTrue((self.tmp / "a.jpg").exists())
+
+
+class ResizeTests(TempDirTestCase):
+    def test_compute_width(self) -> None:
         spec = core.ResizeSpec("width", "1920")
-        self.assertEqual(core.compute_target(4000, 3000, spec), (1920, 1440))
-        self.assertEqual(core.compute_target(1920, 1080, spec), None)
+        result = core.compute_target(4000, 3000, spec)
+        self.assertEqual((result.width, result.height), (1920, 1440))
+        self.assertFalse(result.unchanged)
 
-    def test_width_portrait_and_square(self) -> None:
-        spec = core.ResizeSpec("width", "100")
-        self.assertEqual(core.compute_target(400, 200, spec), (100, 50))
-        self.assertEqual(core.compute_target(200, 400, spec), (100, 200))
-        self.assertEqual(core.compute_target(300, 300, spec), (100, 100))
+    def test_compute_height(self) -> None:
+        spec = core.ResizeSpec("height", "100")
+        result = core.compute_target(400, 200, spec)
+        self.assertEqual((result.width, result.height), (200, 100))
 
-    def test_width_never_upscales(self) -> None:
-        self.assertIsNone(core.compute_target(
-            400, 200, core.ResizeSpec("width", "1920")))
-        self.assertIsNone(core.compute_target(
-            400, 200, core.ResizeSpec("width", "400")))
+    def test_compute_percent(self) -> None:
+        spec = core.ResizeSpec("percent", "50%")
+        result = core.compute_target(400, 200, spec)
+        self.assertEqual((result.width, result.height), (200, 100))
 
-    def test_percent(self) -> None:
-        spec = core.ResizeSpec("percent", "50")
-        self.assertEqual(core.compute_target(400, 200, spec), (200, 100))
-        self.assertEqual(core.compute_target(400, 200, core.ResizeSpec(
-            "percent", "50%")), (200, 100))
+    def test_no_upscale_by_default(self) -> None:
+        result = core.compute_target(
+            400, 200, core.ResizeSpec("width", "1920"))
+        self.assertTrue(result.unchanged)
+        self.assertTrue(result.blocked_by_upscale)
+        self.assertEqual((result.width, result.height), (400, 200))
 
-    def test_percent_never_upscales(self) -> None:
-        self.assertIsNone(core.compute_target(
-            400, 200, core.ResizeSpec("percent", "150")))
-
-    def test_invalid_values(self) -> None:
-        for spec in (
-            core.ResizeSpec("none", ""),
-            core.ResizeSpec("width", "abc"),
-            core.ResizeSpec("width", "0"),
-            core.ResizeSpec("width", "100x100"),
-            core.ResizeSpec("percent", "0"),
-            core.ResizeSpec("percent", "abc"),
-            core.ResizeSpec("unknown", "1"),
-        ):
-            self.assertIsNone(core.compute_target(400, 200, spec), spec)
+    def test_allow_upscale(self) -> None:
+        result = core.compute_target(
+            400, 200, core.ResizeSpec("width", "800", allow_upscale=True))
+        self.assertEqual((result.width, result.height), (800, 400))
 
     def test_validate_resize_spec(self) -> None:
         self.assertIsNone(core.validate_resize_spec(
@@ -457,122 +384,170 @@ class ResizeMathTests(TempDirTestCase):
         self.assertIsNotNone(core.validate_resize_spec(
             core.ResizeSpec("width", "0")))
         self.assertIsNotNone(core.validate_resize_spec(
-            core.ResizeSpec("width", "abc")))
-        self.assertIsNotNone(core.validate_resize_spec(
-            core.ResizeSpec("percent", "150")))
+            core.ResizeSpec("percent", "abc")))
         self.assertIsNone(core.validate_resize_spec(
             core.ResizeSpec("percent", "50")))
 
+    def test_plan_resize_skips_unchanged(self) -> None:
+        photos = self.photos("a.jpg")
+        plan = core.plan_resize(
+            photos, core.ResizeSpec("width", "1920"))
+        self.assertEqual(plan[0].status, core.STATUS_SKIP)
 
-class ProcessPhotoTests(TempDirTestCase):
-    def test_copy_when_nothing_changes(self) -> None:
-        source = write_image(self.tmp / "a.jpg", (120, 90))
-        out = self.tmp / "out" / "renamed.jpg"
+    def test_resize_in_place(self) -> None:
+        source = write_image(self.tmp / "a.jpg", (400, 200))
         photo = core.read_photo(source)
         result = core.process_photo(
-            photo, out, core.ResizeSpec("none"), out_format="keep")
-        self.assertEqual(result, out)
-        self.assertEqual(out.read_bytes(), source.read_bytes())
+            photo, source, resize_spec=core.ResizeSpec("width", "100"),
+            in_place=True)
+        self.assertEqual(result, source)
+        with Image.open(source) as image:
+            self.assertEqual(image.size, (100, 50))
+        self.assertNoTemps(self.tmp)
 
-    def test_resize_output_size(self) -> None:
+    def test_resize_noop_keeps_bytes(self) -> None:
         source = write_image(self.tmp / "a.jpg", (400, 200))
-        out = self.tmp / "out" / "small.jpg"
+        before = source.read_bytes()
         photo = core.read_photo(source)
         core.process_photo(
-            photo, out, core.ResizeSpec("width", "100"),
-            out_format="jpeg")
+            photo, source, resize_spec=core.ResizeSpec("width", "1920"),
+            in_place=True)
+        self.assertEqual(source.read_bytes(), before)
+
+    def test_resize_noop_does_not_decode_pixels(self) -> None:
+        from unittest import mock
+        source = write_image(self.tmp / "a.png", (400, 200))
+        photo = core.read_photo(source)
+        with mock.patch.object(
+            Image.Image, "load",
+            side_effect=AssertionError("no-op resize decoded pixels"),
+        ):
+            core.process_photo(
+                photo, source,
+                resize_spec=core.ResizeSpec("width", "1920"),
+                in_place=True)
+        self.assertTrue(source.exists())
+
+    def test_resize_uses_display_orientation(self) -> None:
+        exif = Image.Exif()
+        exif[core.EXIF_ORIENTATION] = 6
+        source = write_image(self.tmp / "rot.jpg", (300, 100), "blue",
+                             exif=exif)
+        photo = core.read_photo(source)
+        self.assertEqual((photo.width, photo.height), (100, 300))
+        core.process_photo(
+            photo, source, resize_spec=core.ResizeSpec("width", "50"),
+            in_place=True)
+        with Image.open(source) as image:
+            self.assertEqual(image.size, (50, 150))
+            self.assertIn(
+                image.getexif().get(core.EXIF_ORIENTATION), (None, 1))
+
+    def test_resize_folder_mode_keeps_source(self) -> None:
+        source = write_image(self.tmp / "a.jpg", (400, 200))
+        photo = core.read_photo(source)
+        out = self.tmp / "out" / "a.jpg"
+        core.process_photo(
+            photo, out, resize_spec=core.ResizeSpec("width", "100"))
+        self.assertTrue(source.exists())
+        self.assertTrue(out.exists())
         with Image.open(out) as image:
             self.assertEqual(image.size, (100, 50))
 
-    def test_alpha_png_to_jpeg_gets_white_background(self) -> None:
-        source = self.tmp / "alpha.png"
-        image = Image.new("RGBA", (80, 80), (255, 0, 0, 0))
-        for x in range(30, 50):
-            for y in range(30, 50):
-                image.putpixel((x, y), (0, 0, 255, 255))
-        image.save(source)
-
-        out = self.tmp / "out.jpg"
-        core.process_photo(
-            core.read_photo(source), out, core.ResizeSpec("none"),
-            out_format="jpeg")
-        with Image.open(out) as result:
-            self.assertEqual(result.mode, "RGB")
-            corner = result.getpixel((2, 2))
-            center = result.getpixel((40, 40))
-        self.assertGreaterEqual(corner[0], 245)
-        self.assertGreaterEqual(corner[1], 245)
-        self.assertGreaterEqual(corner[2], 245)
-        self.assertGreater(center[2], 200)
-
-    def test_exif_orientation_applied_on_reencode(self) -> None:
-        exif = Image.Exif()
-        exif[core.EXIF_ORIENTATION] = 6
-        exif[core.EXIF_DATETIME_ORIGINAL] = "2023:01:02 03:04:05"
-        source = write_image(
-            self.tmp / "rot.jpg", (40, 20), "blue", exif=exif)
-        photo = core.read_photo(source)
-        self.assertEqual((photo.width, photo.height), (20, 40))
-
-        out = self.tmp / "out.png"
-        core.process_photo(
-            photo, out, core.ResizeSpec("none"), out_format="png")
-        with Image.open(out) as result:
-            self.assertEqual(result.size, (20, 40))
-            self.assertIn(result.getexif().get(core.EXIF_ORIENTATION),
-                          (None, 1))
-
-    def test_width_limit_uses_display_orientation(self) -> None:
-        exif = Image.Exif()
-        exif[core.EXIF_ORIENTATION] = 6
-        source = write_image(
-            self.tmp / "tall.jpg", (300, 100), "blue", exif=exif)
-        photo = core.read_photo(source)
-        self.assertEqual((photo.width, photo.height), (100, 300))
-
-        out = self.tmp / "out.png"
-        core.process_photo(
-            photo, out, core.ResizeSpec("width", "50"),
-            out_format="png")
-        with Image.open(out) as result:
-            self.assertEqual(result.size, (50, 150))
-
-    def test_exif_taken_time_is_preserved(self) -> None:
-        exif = Image.Exif()
-        exif[core.EXIF_DATETIME_ORIGINAL] = "2023:01:02 03:04:05"
-        source = write_image(
-            self.tmp / "dated.jpg", (40, 30), "green", exif=exif)
-        out = self.tmp / "out.png"
-        core.process_photo(
-            core.read_photo(source), out, core.ResizeSpec("none"),
-            out_format="png")
-        with Image.open(out) as result:
-            taken = result.getexif().get(core.EXIF_DATETIME_ORIGINAL)
-        self.assertEqual(taken, "2023:01:02 03:04:05")
-
-    def test_same_path_is_refused(self) -> None:
-        source = write_image(self.tmp / "a.jpg")
-        photo = core.read_photo(source)
-        with self.assertRaises(core.ImageToolboxError):
-            core.process_photo(
-                photo, source, core.ResizeSpec("none"), out_format="jpeg")
-
-    def test_corrupt_image_raises(self) -> None:
+    def test_corrupt_source_leaves_no_temp(self) -> None:
         source = self.tmp / "bad.jpg"
         source.write_text("not an image", encoding="utf-8")
         photo = core.read_photo(source)
         with self.assertRaises(core.ImageToolboxError):
             core.process_photo(
-                photo, self.tmp / "out.jpg",
-                core.ResizeSpec("none"), out_format="jpeg")
+                photo, source,
+                resize_spec=core.ResizeSpec("width", "10"),
+                in_place=True)
+        self.assertEqual(source.read_text(encoding="utf-8"), "not an image")
+        self.assertNoTemps(self.tmp)
 
-    def test_creates_nested_output_directory(self) -> None:
-        source = write_image(self.tmp / "a.jpg")
-        out = self.tmp / "a" / "b" / "c.jpg"
+
+class FormatTests(TempDirTestCase):
+    def test_plan_format_same_path(self) -> None:
+        photos = self.photos("a.jpg")
+        plan = core.plan_format(
+            photos, core.FormatSpec("png", 92, True))
+        self.assertEqual(plan[0].target, self.tmp / "a.png")
+        self.assertTrue(plan[0].actionable)
+
+    def test_plan_format_ext_conflict(self) -> None:
+        photos = self.photos("a.png")
+        write_image(self.tmp / "a.jpg")
+        plan = core.plan_format(
+            photos, core.FormatSpec("jpeg", 92, True))
+        self.assertEqual(plan[0].status, core.STATUS_EXISTS)
+
+    def test_plan_format_target_is_other_source(self) -> None:
+        photos = self.photos("a.png", "a.jpg")
+        plan = core.plan_format(
+            photos, core.FormatSpec("jpeg", 92, True))
+        self.assertEqual(plan[0].status, core.STATUS_CONFLICT)
+
+    def test_convert_png_to_jpeg_in_place(self) -> None:
+        source = self.tmp / "alpha.png"
+        image = Image.new("RGBA", (40, 40), (255, 0, 0, 0))
+        for x in range(10, 30):
+            for y in range(10, 30):
+                image.putpixel((x, y), (0, 0, 255, 255))
+        image.save(source)
+        photo = core.read_photo(source)
+        spec = core.FormatSpec("jpeg", 92, True)
+        out = self.tmp / "alpha.jpg"
         core.process_photo(
-            core.read_photo(source), out, core.ResizeSpec("none"),
-            out_format="jpeg")
-        self.assertTrue(out.exists())
+            photo, out, format_spec=spec, in_place=True)
+        self.assertFalse(source.exists())
+        with Image.open(out) as result:
+            self.assertEqual(result.format, "JPEG")
+            self.assertEqual(result.mode, "RGB")
+            corner = result.getpixel((1, 1))
+            center = result.getpixel((20, 20))
+        self.assertGreaterEqual(min(corner), 245)
+        self.assertGreater(center[2], 200)
+        self.assertNoTemps(self.tmp)
+
+    def test_convert_to_webp(self) -> None:
+        photos = self.photos("a.jpg")
+        spec = core.FormatSpec("webp", 80, True)
+        plan = core.plan_format(photos, spec)
+        core.process_photo(
+            photos[0], plan[0].target, format_spec=spec, in_place=True)
+        self.assertTrue((self.tmp / "a.webp").exists())
+        with Image.open(self.tmp / "a.webp") as image:
+            self.assertEqual(image.format, "WEBP")
+
+    def test_keep_extension(self) -> None:
+        photos = self.photos("a.png")
+        spec = core.FormatSpec("jpeg", 92, change_ext=False)
+        plan = core.plan_format(photos, spec)
+        self.assertEqual(plan[0].target, self.tmp / "a.png")
+        core.process_photo(
+            photos[0], plan[0].target, format_spec=spec, in_place=True)
+        with Image.open(self.tmp / "a.png") as image:
+            self.assertEqual(image.format, "JPEG")
+
+    def test_folder_copy(self) -> None:
+        photos = self.photos("a.jpg")
+        spec = core.FormatSpec("png", 92, True)
+        out = self.tmp / "out"
+        plan = core.plan_format(
+            photos, spec, in_place=False, out_dir=out)
+        core.process_photo(
+            photos[0], plan[0].target, format_spec=spec)
+        self.assertTrue((self.tmp / "a.jpg").exists())
+        self.assertTrue((out / "a.png").exists())
+
+    def test_validate_format_spec(self) -> None:
+        self.assertIsNone(core.validate_format_spec(
+            core.FormatSpec("jpeg", 92, True)))
+        self.assertIsNotNone(core.validate_format_spec(
+            core.FormatSpec("gif", 92, True)))
+        self.assertIsNotNone(core.validate_format_spec(
+            core.FormatSpec("jpeg", 0, True)))
 
 
 class PdfTests(TempDirTestCase):
@@ -587,7 +562,7 @@ class PdfTests(TempDirTestCase):
         self.assertEqual(
             len(re.findall(rb"/Type\s*/Page[^s]", data)), 2)
 
-    def test_page_width_uses_widest_image_without_a4_border(self) -> None:
+    def test_uniform_width(self) -> None:
         images = [
             write_image(self.tmp / "a.jpg", (400, 200)),
             write_image(self.tmp / "b.jpg", (200, 400)),
@@ -602,9 +577,23 @@ class PdfTests(TempDirTestCase):
             for match in re.findall(rb"/MediaBox\s*\[([^\]]+)\]", data)
         ]
         self.assertEqual(len(boxes), 3)
-        # 页宽统一取最宽的 800；窄图等比放大，页高随图片比例
         self.assertEqual([box[2] for box in boxes], [800.0, 800.0, 800.0])
         self.assertEqual([box[3] for box in boxes], [400.0, 1600.0, 600.0])
+
+    def test_each_page_uses_own_size(self) -> None:
+        images = [
+            write_image(self.tmp / "a.jpg", (400, 200)),
+            write_image(self.tmp / "b.jpg", (200, 400)),
+        ]
+        pdf = self.tmp / "album.pdf"
+        core.build_pdf(images, pdf, uniform_width=False)
+        data = pdf.read_bytes()
+        boxes = [
+            [float(part) for part in match.split()]
+            for match in re.findall(rb"/MediaBox\s*\[([^\]]+)\]", data)
+        ]
+        self.assertEqual([[box[2], box[3]] for box in boxes],
+                         [[400.0, 200.0], [200.0, 400.0]])
 
     def test_alpha_png_gets_soft_mask(self) -> None:
         path = self.tmp / "alpha.png"
@@ -612,6 +601,12 @@ class PdfTests(TempDirTestCase):
         pdf = self.tmp / "alpha.pdf"
         core.build_pdf([path], pdf)
         self.assertIn(b"/SMask", pdf.read_bytes())
+
+    def test_webp_can_be_embedded(self) -> None:
+        path = self.tmp / "a.webp"
+        Image.new("RGB", (40, 30), "red").save(path, "WEBP")
+        pdf = self.tmp / "a.pdf"
+        self.assertEqual(core.build_pdf([path], pdf), 1)
 
     def test_empty_input_raises(self) -> None:
         with self.assertRaises(core.ImageToolboxError):
@@ -631,6 +626,31 @@ class PdfTests(TempDirTestCase):
             core.build_pdf([image], image)
         with Image.open(image) as opened:
             self.assertEqual(opened.size, (20, 20))
+
+    def test_plan_pdf_page_sizes(self) -> None:
+        photos = self.photos("a.jpg", "b.jpg")
+        # 覆盖为不同尺寸
+        write_image(self.tmp / "a.jpg", (400, 200))
+        write_image(self.tmp / "b.jpg", (200, 400))
+        photos = [
+            core.read_photo(self.tmp / "a.jpg"),
+            core.read_photo(self.tmp / "b.jpg"),
+        ]
+        plan = core.plan_pdf(photos, self.tmp / "album.pdf")
+        self.assertEqual([item.page_index for item in plan], [1, 2])
+        self.assertEqual(plan[0].page_size, (400.0, 200.0))
+        self.assertEqual(plan[1].page_size, (400.0, 800.0))
+
+    def test_default_pdf_path_avoids_existing(self) -> None:
+        photos = self.photos("a.jpg")
+        path = core.default_pdf_path(
+            photos, now=datetime(2026, 1, 2, 3, 4, 5))
+        self.assertEqual(path.name, f"{self.tmp.name}_合并_20260102.pdf")
+        path.write_bytes(b"%PDF")
+        second = core.default_pdf_path(
+            photos, now=datetime(2026, 1, 2, 3, 4, 5))
+        self.assertEqual(
+            second.name, f"{self.tmp.name}_合并_20260102_2.pdf")
 
     def test_orientation_matrices_match_pillow(self) -> None:
         """EXIF 方向矩阵必须和 PIL 的 exif_transpose 逐像素一致。"""
@@ -668,6 +688,114 @@ class PdfTests(TempDirTestCase):
                         f"orientation={orientation} "
                         f"source=({column},{row})",
                     )
+
+
+class ScanAndMetadataTests(TempDirTestCase):
+    def test_collect_images_recursive_and_handled(self) -> None:
+        nested = self.tmp / "nested"
+        nested.mkdir()
+        first = write_image(self.tmp / "a.jpg")
+        second = write_image(nested / "b.PNG")
+        handled = self.tmp / "handled"
+        handled.mkdir()
+        write_image(handled / "c.jpg")
+        (self.tmp / "note.txt").write_text("x", encoding="utf-8")
+
+        self.assertEqual(
+            core.collect_images([self.tmp], recursive=True),
+            [first, second])
+        self.assertEqual(
+            core.collect_images([self.tmp], recursive=False), [first])
+        self.assertEqual(
+            core.collect_images([handled], recursive=True),
+            [handled / "c.jpg"])
+
+    def test_collect_images_stop(self) -> None:
+        write_image(self.tmp / "a.jpg")
+        self.assertEqual(
+            core.collect_images([self.tmp], should_stop=lambda: True), [])
+
+    def test_webp_is_collected(self) -> None:
+        path = self.tmp / "a.webp"
+        Image.new("RGB", (20, 20), "red").save(path, "WEBP")
+        self.assertEqual(core.collect_images([self.tmp]), [path])
+
+    def test_read_photo_orientation_and_taken(self) -> None:
+        exif = Image.Exif()
+        exif[core.EXIF_ORIENTATION] = 6
+        exif[core.EXIF_DATETIME_ORIGINAL] = "2023:01:02 03:04:05"
+        path = write_image(
+            self.tmp / "rot.jpg", (40, 20), "blue", exif=exif)
+
+        photo = core.read_photo(path)
+        self.assertEqual((photo.width, photo.height), (20, 40))
+        self.assertEqual(photo.taken, datetime(2023, 1, 2, 3, 4, 5))
+        self.assertEqual(photo.image_format, "jpeg")
+
+    def test_read_photo_png_does_not_decode_pixels(self) -> None:
+        """PNG 读元数据不能触发 getexif/load，否则大截图会整图解码。"""
+        exif = Image.Exif()
+        exif[core.EXIF_ORIENTATION] = 6
+        exif[core.EXIF_DATETIME_ORIGINAL] = "2023:01:02 03:04:05"
+        path = write_image(
+            self.tmp / "shot.png", (40, 20), "blue", exif=exif)
+
+        from unittest import mock
+        with (
+            mock.patch.object(
+                Image.Image, "load",
+                side_effect=AssertionError("reading metadata decoded pixels")),
+            mock.patch.object(
+                Image.Image, "getexif",
+                side_effect=AssertionError("PNG metadata used getexif")),
+        ):
+            photo = core.read_photo(path)
+
+        self.assertEqual((photo.width, photo.height), (20, 40))
+        self.assertEqual(photo.taken, datetime(2023, 1, 2, 3, 4, 5))
+
+    def test_read_photo_corrupt(self) -> None:
+        path = self.tmp / "bad.jpg"
+        path.write_text("not an image", encoding="utf-8")
+        photo = core.read_photo(path)
+        self.assertEqual((photo.width, photo.height), (0, 0))
+
+    def test_parse_exif_datetime(self) -> None:
+        self.assertEqual(
+            core.parse_exif_datetime("2020:12:31 23:59:58"),
+            datetime(2020, 12, 31, 23, 59, 58))
+        self.assertIsNone(core.parse_exif_datetime("2020-13-99 99:99:99"))
+        self.assertIsNone(core.parse_exif_datetime(None))
+
+    def test_oriented_size(self) -> None:
+        self.assertEqual(core.oriented_size(40, 20, 1), (40, 20))
+        self.assertEqual(core.oriented_size(40, 20, 6), (20, 40))
+        self.assertEqual(core.oriented_size(40, 20, 8), (20, 40))
+
+
+class FilenameValidationTests(TempDirTestCase):
+    def test_reserved_names(self) -> None:
+        for name in ("CON", "con.jpg", "NUL.txt", "COM1.jpg", "LPT9.png"):
+            self.assertIsNotNone(core.validate_filename(name), name)
+
+    def test_invalid_characters(self) -> None:
+        for name in ("a/b.jpg", "a\\b.jpg", "a:b.jpg", "a?.jpg", "a<.jpg"):
+            self.assertIsNotNone(core.validate_filename(name), name)
+
+    def test_trailing_space_or_dot(self) -> None:
+        self.assertIsNotNone(core.validate_filename("a.jpg "))
+        self.assertIsNotNone(core.validate_filename("a.jpg."))
+
+    def test_empty_and_dot_only(self) -> None:
+        self.assertIsNotNone(core.validate_filename(""))
+        self.assertIsNotNone(core.validate_filename("..."))
+        self.assertIsNotNone(core.validate_filename("   "))
+
+    def test_too_long(self) -> None:
+        self.assertIsNotNone(core.validate_filename("a" * 256 + ".jpg"))
+
+    def test_unicode_ok(self) -> None:
+        self.assertIsNone(core.validate_filename("照片_001.jpg"))
 
 
 if __name__ == "__main__":

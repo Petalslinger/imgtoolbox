@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""ImgToolbox —— 批量重命名 / 批量改分辨率 / 合成 PDF。
+"""ImgToolbox —— 批量重命名 / 改分辨率 / 转格式 / 导出 PDF。
 
-GUI 用标准库 tkinter，图像用 Pillow，PDF 用 reportlab。
-只处理 JPG / PNG；源文件只读，处理结果写入输出文件夹。
+界面参考网页版：左栏是四个分区共用的文件池，负责勾选、排序和手动
+调整顺序；右侧是四个互相独立的分区，参数互不影响。前三个分区可以
+选择「原位复写」或「另存到文件夹」；原位复写执行前统一确认一次。
 
 运行：  python imgtoolbox.py
 依赖：  pip install -r requirements.txt
@@ -15,34 +16,44 @@ import queue
 import sys
 import threading
 import traceback
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from tkinter import filedialog, font as tkfont, messagebox, ttk
 import tkinter as tk
 
 from imgtoolbox_core import (
-    DEFAULT_TEMPLATE,
-    HANDLED_DIR_NAME,
+    FORMAT_EXTENSIONS,
+    FORMAT_LABELS,
     QUALITY_DEFAULT,
-    QUALITY_MAX,
-    QUALITY_MIN,
+    STATUS_SKIP,
+    FormatSpec,
     ImageToolboxError,
+    JobCancelled,
     Photo,
     PlanItem,
+    RenameRule,
     ResizeSpec,
     build_pdf,
     collect_images,
-    plan_counts,
-    plan_outputs,
+    compute_target,
+    default_pdf_path,
+    execute_rename,
     path_key,
+    plan_counts,
+    plan_format,
+    plan_pdf,
+    plan_rename,
+    plan_resize,
     process_photo,
     read_photo,
+    sort_photos,
+    validate_format_spec,
+    validate_rename_rule,
     validate_resize_spec,
-    validate_template,
 )
 
 IMAGE_FILETYPES = [
-    ("图片", "*.jpg *.jpeg *.png"),
+    ("图片", "*.jpg *.jpeg *.png *.webp"),
     ("所有文件", "*.*"),
 ]
 
@@ -52,20 +63,50 @@ PROCESS_WORKERS = 8
 
 SORT_CHOICES = {
     "文件名（自然排序）": "name",
+    "文件名（字典序）": "lex",
     "修改时间": "modified",
     "拍摄时间": "taken",
+    "手动排序": "manual",
 }
 
+ORDER_CHOICES = {"升序": "asc", "降序": "desc"}
+
 RESIZE_CHOICES = {
-    "不缩放": "none",
-    "限制宽度": "width",
+    "按宽度": "width",
+    "按高度": "height",
     "按百分比": "percent",
 }
 
+RESIZE_PRESETS = (
+    ("width", "1920"),
+    ("width", "1280"),
+    ("width", "1080"),
+    ("width", "800"),
+    ("width", "640"),
+    ("percent", "50"),
+    ("percent", "25"),
+)
+
 FORMAT_CHOICES = {
-    "保持原格式": "keep",
-    "转成 JPEG": "jpeg",
-    "转成 PNG": "png",
+    "PNG": "png",
+    "JPEG": "jpeg",
+    "WebP": "webp",
+}
+
+TAB_IDS = ("rename", "resize", "format", "pdf")
+
+TAB_HINTS = {
+    "rename": "只改文件名，图片内容与格式不变",
+    "resize": "只改尺寸，格式和文件名不变",
+    "format": "只换图片编码，尺寸不变；后缀可选是否跟着换",
+    "pdf": "把所有勾选的图按左栏顺序合并成一份 PDF",
+}
+
+RUN_LABELS = {
+    "rename": "执行：重命名",
+    "resize": "执行：改分辨率",
+    "format": "执行：转格式",
+    "pdf": "合并为 PDF",
 }
 
 
@@ -141,31 +182,28 @@ def ui_scale_for_dpi(dpi: float) -> float:
     return max(1.0, min(3.0, dpi / 96.0))
 
 
-@dataclass(frozen=True)
-class RunSettings:
-    template: str
-    start_index: int
-    sort_mode: str
-    spec: ResizeSpec
-    out_dir: Path | None          # None = 每张图所在文件夹/handled
-    out_format: str
-    quality: int
-    overwrite: bool
-    pdf_enabled: bool
-    pdf_path: Path | None         # None = 执行时根据输出位置自动决定
-
-
 class App:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.photos: list[Photo] = []
+        self.selected: set[str] = set()
         self.plan: list[PlanItem] | None = None
+        self.plan_tab: str | None = None
+        self.plan_errors: list[str] = []
+        self.pdf_target: Path | None = None
+
         self.busy = False
         self.cancel_event: threading.Event | None = None
         self.events: queue.Queue[tuple] = queue.Queue()
         self._closed = False
+        self._building = True
         self._poll_id: str | None = None
+        self._refresh_job: str | None = None
         self._busy_widgets: list[tk.Widget] = []
+
+        # 手动排序：进入前记录自动排序方式，供“还原排序”恢复
+        self._auto_sort_mode = "name"
+        self._auto_sort_order = "asc"
 
         # DPI：字体按真实 DPI 放大，窗口/列宽等像素尺寸同步放大
         self.ui_scale = ui_scale_for_dpi(detect_dpi(root))
@@ -187,25 +225,31 @@ class App:
         screen_width = root.winfo_screenwidth()
         screen_height = root.winfo_screenheight()
         width = min(
-            self._px(1180),
+            self._px(1280),
             max(self._px(800), screen_width - self._px(40)),
         )
         height = min(
-            self._px(780),
-            max(self._px(600), screen_height - self._px(40)),
+            self._px(860),
+            max(self._px(560), screen_height - self._px(100)),
         )
         root.geometry(f"{width}x{height}")
         root.minsize(
-            min(self._px(940), width),
-            min(self._px(740), height),
+            min(self._px(900), width),
+            min(self._px(620), height),
         )
         root.protocol("WM_DELETE_WINDOW", self._on_close)
 
+        self._init_vars()
         self._build_toolbar()
         self._build_body()
-        self._build_status()
+        self._build_bottom()
+        self._bind_var_traces()
 
+        self._building = False
+        self._refresh_all()
         self._poll_id = root.after(80, self._poll_events)
+
+    # ------------------------------------------------------------ 尺寸
 
     def _px(self, value: float) -> int:
         """把 96 DPI 下的设计像素换算成当前 DPI 的像素。"""
@@ -214,65 +258,208 @@ class App:
     def _pad(self, *values: float) -> tuple[int, ...]:
         return tuple(self._px(value) for value in values)
 
+    # ------------------------------------------------------------ 变量
+
+    def _init_vars(self) -> None:
+        # 文件池
+        self.sort_var = tk.StringVar(value="文件名（自然排序）")
+        self.order_var = tk.StringVar(value="升序")
+        self.recursive_var = tk.BooleanVar(value=False)
+        self.stat_var = tk.StringVar(value="共 0 张 · 已选 0")
+
+        # 输出方式
+        self.in_place_var = tk.BooleanVar(value=True)
+        self.out_dir_var = tk.StringVar(value="")
+        self.overwrite_var = tk.BooleanVar(value=False)
+        self.output_hint_var = tk.StringVar(value="")
+
+        # 分区一：重命名
+        self.replace_on_var = tk.BooleanVar(value=False)
+        self.find_var = tk.StringVar(value="")
+        self.replace_with_var = tk.StringVar(value="")
+        self.regex_var = tk.BooleanVar(value=False)
+        self.case_var = tk.BooleanVar(value=False)
+        self.prefix_on_var = tk.BooleanVar(value=False)
+        self.prefix_var = tk.StringVar(value="")
+        self.number_on_var = tk.BooleanVar(value=False)
+        self.number_start_var = tk.StringVar(value="1")
+        self.number_step_var = tk.StringVar(value="1")
+        self.number_pad_var = tk.StringVar(value="3")
+        self.number_sep_var = tk.StringVar(value="_")
+        self.number_pos_var = tk.StringVar(value="后缀")
+        self.number_order_var = tk.StringVar(value="升序")
+
+        # 分区二：改分辨率
+        self.resize_mode_var = tk.StringVar(value="按宽度")
+        self.resize_value_var = tk.StringVar(value="1920")
+        self.resize_upscale_var = tk.BooleanVar(value=False)
+
+        # 分区三：转格式
+        self.format_var = tk.StringVar(value="JPEG")
+        self.quality_var = tk.IntVar(value=QUALITY_DEFAULT)
+        self.change_ext_var = tk.BooleanVar(value=True)
+
+        # 分区四：导出 PDF
+        self.pdf_uniform_var = tk.BooleanVar(value=True)
+        self.pdf_path_var = tk.StringVar(value="")
+
+        self.tab_summary_vars = {
+            tab: tk.StringVar(value="")
+            for tab in TAB_IDS
+        }
+        self.tab_hint_var = tk.StringVar(value=TAB_HINTS["rename"])
+
+    def _bind_var_traces(self) -> None:
+        watched = (
+            self.in_place_var, self.out_dir_var, self.overwrite_var,
+            self.replace_on_var, self.find_var, self.replace_with_var,
+            self.regex_var, self.case_var,
+            self.prefix_on_var, self.prefix_var,
+            self.number_on_var, self.number_start_var,
+            self.number_step_var, self.number_pad_var,
+            self.number_sep_var, self.number_pos_var,
+            self.number_order_var,
+            self.resize_mode_var, self.resize_value_var,
+            self.resize_upscale_var,
+            self.format_var, self.quality_var, self.change_ext_var,
+            self.pdf_uniform_var, self.pdf_path_var,
+        )
+        for variable in watched:
+            variable.trace_add("write", self._on_settings_changed)
+
+    def _on_settings_changed(self, *_args: object) -> None:
+        self._update_dynamic_states()
+        self._schedule_refresh()
+
+    def _schedule_refresh(self, delay: int = 140) -> None:
+        if self._building or self._closed:
+            return
+        if self._refresh_job is not None:
+            try:
+                self.root.after_cancel(self._refresh_job)
+            except tk.TclError:
+                pass
+        self._refresh_job = self.root.after(delay, self._refresh_all)
+
     # ------------------------------------------------------------ 布局
 
     def _build_toolbar(self) -> None:
         bar = ttk.Frame(
-            self.root, padding=self._pad(10, 8, 10, 4))
+            self.root, padding=self._pad(10, 8, 10, 2))
         bar.pack(side="top", fill="x")
+        bar.columnconfigure(9, weight=1)
 
         buttons = [
-            ("添加文件", self.add_files),
+            ("添加图片", self.add_files),
             ("添加文件夹", self.add_folder),
             ("移除选中", self.remove_selected),
             ("清空", self.clear),
         ]
         for index, (text, command) in enumerate(buttons):
             button = ttk.Button(bar, text=text, command=command)
-            button.pack(
-                side="left",
-                padx=(0 if index == 0 else self._px(8), 0),
-            )
+            button.grid(
+                row=0, column=index, padx=(0, self._px(8)),
+                sticky="w")
             self._busy_widgets.append(button)
 
+        recursive = ttk.Checkbutton(
+            bar, text="包含子文件夹", variable=self.recursive_var)
+        recursive.grid(row=0, column=4, padx=(self._px(4), self._px(12)))
+        self._busy_widgets.append(recursive)
+
         ttk.Label(
-            bar,
-            text="源文件只读；结果按模板写入输出文件夹",
-            foreground="#666",
-        ).pack(side="right")
+            bar, textvariable=self.stat_var, foreground="#555",
+        ).grid(row=0, column=10, sticky="e")
+
+        line = ttk.Frame(
+            self.root, padding=self._pad(10, 2, 10, 4))
+        line.pack(side="top", fill="x")
+        line.columnconfigure(10, weight=1)
+
+        ttk.Label(line, text="排序").grid(row=0, column=0, sticky="w")
+        sort_box = ttk.Combobox(
+            line, textvariable=self.sort_var, state="readonly",
+            values=tuple(SORT_CHOICES), width=18,
+        )
+        sort_box.grid(row=0, column=1, padx=(self._px(4), self._px(12)))
+        sort_box.bind("<<ComboboxSelected>>", self._on_sort_changed)
+        self._busy_widgets.append(sort_box)
+        self.sort_box = sort_box
+
+        ttk.Label(line, text="方向").grid(row=0, column=2, sticky="w")
+        order_box = ttk.Combobox(
+            line, textvariable=self.order_var, state="readonly",
+            values=tuple(ORDER_CHOICES), width=6,
+        )
+        order_box.grid(row=0, column=3, padx=(self._px(4), self._px(12)))
+        order_box.bind("<<ComboboxSelected>>", self._on_sort_changed)
+        self._busy_widgets.append(order_box)
+        self.order_box = order_box
+
+        self.move_up_button = ttk.Button(
+            line, text="上移", command=lambda: self._move_current(-1))
+        self.move_up_button.grid(row=0, column=4, padx=(0, self._px(6)))
+        self.move_down_button = ttk.Button(
+            line, text="下移", command=lambda: self._move_current(1))
+        self.move_down_button.grid(row=0, column=5, padx=(0, self._px(6)))
+        self.reset_order_button = ttk.Button(
+            line, text="还原排序", command=self._reset_order)
+        self.reset_order_button.grid(row=0, column=6, padx=(0, self._px(12)))
+        self._busy_widgets.extend([
+            self.move_up_button, self.move_down_button,
+            self.reset_order_button,
+        ])
+
+        select_buttons = (
+            ("全选", lambda: self._set_all_selected(True)),
+            ("全不选", lambda: self._set_all_selected(False)),
+            ("反选", self._invert_selection),
+        )
+        for index, (text, command) in enumerate(select_buttons):
+            button = ttk.Button(line, text=text, command=command)
+            button.grid(row=0, column=7 + index, padx=(0, self._px(6)))
+            self._busy_widgets.append(button)
 
     def _build_body(self) -> None:
         body = ttk.PanedWindow(self.root, orient="horizontal")
         body.pack(
             side="top", fill="both", expand=True,
-            padx=self._px(10), pady=self._px(6))
+            padx=self._px(10), pady=self._px(4))
 
         left = ttk.Frame(body)
         right = ttk.Frame(body)
-        body.add(left, weight=4)
-        body.add(right, weight=2)
+        body.add(left, weight=11)
+        body.add(right, weight=9)
 
         left.columnconfigure(0, weight=1)
         left.rowconfigure(0, weight=1)
 
-        columns = ("file", "size", "new", "status")
+        columns = ("pick", "file", "size", "result", "status")
         self.tree = ttk.Treeview(
             left, columns=columns, show="headings", selectmode="extended")
-        for key, title, width, stretch in (
-            ("file", "源文件", 300, True),
-            ("size", "尺寸", 100, False),
-            ("new", "输出文件名", 260, True),
-            ("status", "状态", 120, False),
+        for key, title, width, anchor, stretch in (
+            ("pick", "✓", 38, "center", False),
+            ("file", "源文件", 290, "w", True),
+            ("size", "尺寸", 100, "w", False),
+            ("result", "处理结果", 260, "w", True),
+            ("status", "状态", 110, "w", False),
         ):
             self.tree.heading(key, text=title)
             self.tree.column(
-                key, width=self._px(width), anchor="w", stretch=stretch)
+                key, width=self._px(width), anchor=anchor, stretch=stretch)
 
         self.tree.tag_configure("ok", foreground="#166534")
+        self.tree.tag_configure("skip", foreground="#6b7280")
         self.tree.tag_configure("bad", foreground="#b91c1c")
+        self.tree.tag_configure("off", foreground="#9ca3af")
+
         self.tree.grid(row=0, column=0, sticky="nsew")
+        self.tree.bind("<Button-1>", self._on_tree_click)
+        self.tree.bind("<space>", self._on_tree_space)
         self.tree.bind("<<TreeviewSelect>>", self._show_selected_detail)
         self.tree.bind("<Delete>", lambda _event: self.remove_selected())
+        self.tree.bind("<Alt-Up>", lambda _event: self._move_current(-1))
+        self.tree.bind("<Alt-Down>", lambda _event: self._move_current(1))
 
         vertical = ttk.Scrollbar(
             left, orient="vertical", command=self.tree.yview)
@@ -283,197 +470,363 @@ class App:
         self.tree.configure(
             yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
 
-        self.detail_var = tk.StringVar(value="预览后会在这里显示完整路径和提示")
+        self.detail_var = tk.StringVar(
+            value="勾选左侧文件后，右侧四个分区分别显示处理结果")
         ttk.Label(
             left, textvariable=self.detail_var, foreground="#555",
             anchor="w", padding=self._pad(2, 6, 2, 2),
+            wraplength=self._px(650),
         ).grid(row=2, column=0, columnspan=2, sticky="ew")
 
         self._build_settings(right)
 
     def _build_settings(self, parent: ttk.Frame) -> None:
         parent.columnconfigure(0, weight=1)
+        parent.rowconfigure(0, weight=1)
 
-        self.template_var = tk.StringVar(value=DEFAULT_TEMPLATE)
-        self.start_var = tk.StringVar(value="1")
-        self.sort_var = tk.StringVar(value=next(iter(SORT_CHOICES)))
-        self.resize_mode_var = tk.StringVar(value="限制宽度")
-        self.resize_value_var = tk.StringVar(value="1920")
-        self.resize_hint_var = tk.StringVar()
-        self.quality_var = tk.DoubleVar(value=QUALITY_DEFAULT)
-        self.quality_value_var = tk.StringVar(value=str(QUALITY_DEFAULT))
-        self.format_var = tk.StringVar(value="保持原格式")
-        self.out_dir_var = tk.StringVar(value="")
-        self.overwrite_var = tk.BooleanVar(value=False)
-        self.pdf_enabled_var = tk.BooleanVar(value=False)
-        self.pdf_path_var = tk.StringVar(value="")
+        self.notebook = ttk.Notebook(parent)
+        self.notebook.grid(row=0, column=0, sticky="nsew")
+        self.notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
 
-        self.quality_var.trace_add("write", self._on_quality_changed)
-        self.resize_mode_var.trace_add("write", self._update_resize_hint)
-        self._update_resize_hint()
+        self.tab_frames: dict[str, ttk.Frame] = {}
+        for tab, title in (
+            ("rename", "批量重命名"),
+            ("resize", "改分辨率"),
+            ("format", "转格式"),
+            ("pdf", "导出 PDF"),
+        ):
+            frame = ttk.Frame(self.notebook, padding=self._pad(10, 8))
+            frame.columnconfigure(0, weight=1)
+            self.notebook.add(frame, text=title)
+            self.tab_frames[tab] = frame
 
-        row = 0
-        row = self._section(parent, "重命名（另存副本）", row)
+        self._build_rename_tab(self.tab_frames["rename"])
+        self._build_resize_tab(self.tab_frames["resize"])
+        self._build_format_tab(self.tab_frames["format"])
+        self._build_pdf_tab(self.tab_frames["pdf"])
 
-        ttk.Label(parent, text="模板").grid(row=row, column=0, sticky="w")
-        row += 1
-        ttk.Entry(parent, textvariable=self.template_var).grid(
-            row=row, column=0, sticky="ew")
-        row += 1
         ttk.Label(
-            parent,
-            text="可用：{name} {ext} {n:000} {date:%Y%m%d} "
-                 "{exifdate} {w} {h}",
-            foreground="#666",
-        ).grid(row=row, column=0, sticky="w")
-        row += 1
+            parent, textvariable=self.tab_hint_var, foreground="#666",
+            wraplength=self._px(400),
+        ).grid(row=1, column=0, sticky="w", pady=(self._px(6), 0))
 
-        line = ttk.Frame(parent)
-        line.grid(row=row, column=0, sticky="ew", pady=(8, 0))
-        line.columnconfigure(1, weight=1)
-        ttk.Label(line, text="起始序号").grid(row=0, column=0, sticky="w")
-        ttk.Entry(line, textvariable=self.start_var, width=10).grid(
-            row=0, column=1, sticky="w", padx=(6, 0))
-        ttk.Label(line, text="排序").grid(
-            row=1, column=0, sticky="w", pady=(6, 0))
+    # ---------------------------------------------------------- 分区一
+
+    def _build_rename_tab(self, f: ttk.Frame) -> None:
+        replace_box = ttk.LabelFrame(
+            f, text="① 查找替换", padding=self._pad(8))
+        replace_box.grid(row=0, column=0, sticky="ew")
+        replace_box.columnconfigure(1, weight=1)
+        replace_box.columnconfigure(3, weight=1)
+
+        ttk.Checkbutton(
+            replace_box, text="启用查找替换", variable=self.replace_on_var,
+        ).grid(row=0, column=0, columnspan=4, sticky="w")
+
+        ttk.Label(replace_box, text="查找").grid(
+            row=1, column=0, sticky="w", pady=(self._px(6), 0))
+        ttk.Entry(
+            replace_box, textvariable=self.find_var,
+        ).grid(row=1, column=1, sticky="ew", padx=(self._px(6), self._px(12)),
+               pady=(self._px(6), 0))
+        ttk.Label(replace_box, text="替换为").grid(
+            row=1, column=2, sticky="w", pady=(self._px(6), 0))
+        ttk.Entry(
+            replace_box, textvariable=self.replace_with_var,
+        ).grid(row=1, column=3, sticky="ew", padx=(self._px(6), 0),
+               pady=(self._px(6), 0))
+
+        options = ttk.Frame(replace_box)
+        options.grid(row=2, column=0, columnspan=4, sticky="w",
+                     pady=(self._px(6), 0))
+        ttk.Checkbutton(
+            options, text="按正则表达式", variable=self.regex_var,
+        ).pack(side="left")
+        ttk.Checkbutton(
+            options, text="区分大小写", variable=self.case_var,
+        ).pack(side="left", padx=(self._px(14), 0))
+        ttk.Label(
+            options, text="替换串可用 \\1 引用分组",
+            foreground="#777",
+        ).pack(side="left", padx=(self._px(14), 0))
+
+        prefix_box = ttk.LabelFrame(
+            f, text="② 加前缀", padding=self._pad(8))
+        prefix_box.grid(row=1, column=0, sticky="ew",
+                        pady=(self._px(8), 0))
+        prefix_box.columnconfigure(1, weight=1)
+        ttk.Checkbutton(
+            prefix_box, text="启用前缀", variable=self.prefix_on_var,
+        ).grid(row=0, column=0, columnspan=2, sticky="w")
+        ttk.Label(prefix_box, text="前缀").grid(
+            row=1, column=0, sticky="w", pady=(self._px(6), 0))
+        ttk.Entry(
+            prefix_box, textvariable=self.prefix_var,
+        ).grid(row=1, column=1, sticky="ew",
+               padx=(self._px(6), 0), pady=(self._px(6), 0))
+
+        number_box = ttk.LabelFrame(
+            f, text="③ 重新编号", padding=self._pad(8))
+        number_box.grid(row=2, column=0, sticky="ew",
+                        pady=(self._px(8), 0))
+        for column in (1, 3):
+            number_box.columnconfigure(column, weight=1)
+
+        ttk.Checkbutton(
+            number_box, text="启用编号", variable=self.number_on_var,
+        ).grid(row=0, column=0, columnspan=4, sticky="w")
+
+        ttk.Label(number_box, text="起始值").grid(
+            row=1, column=0, sticky="w", pady=(self._px(6), 0))
+        ttk.Entry(
+            number_box, textvariable=self.number_start_var, width=10,
+        ).grid(row=1, column=1, sticky="w", padx=(self._px(6), self._px(12)),
+               pady=(self._px(6), 0))
+        ttk.Label(number_box, text="步长").grid(
+            row=1, column=2, sticky="w", pady=(self._px(6), 0))
+        ttk.Entry(
+            number_box, textvariable=self.number_step_var, width=10,
+        ).grid(row=1, column=3, sticky="w", padx=(self._px(6), 0),
+               pady=(self._px(6), 0))
+
+        ttk.Label(number_box, text="补零位数").grid(
+            row=2, column=0, sticky="w", pady=(self._px(6), 0))
+        ttk.Spinbox(
+            number_box, from_=1, to=12, textvariable=self.number_pad_var,
+            width=8,
+        ).grid(row=2, column=1, sticky="w", padx=(self._px(6), self._px(12)),
+               pady=(self._px(6), 0))
+        ttk.Label(number_box, text="分隔符").grid(
+            row=2, column=2, sticky="w", pady=(self._px(6), 0))
+        ttk.Entry(
+            number_box, textvariable=self.number_sep_var, width=10,
+        ).grid(row=2, column=3, sticky="w", padx=(self._px(6), 0),
+               pady=(self._px(6), 0))
+
+        ttk.Label(number_box, text="编号位置").grid(
+            row=3, column=0, sticky="w", pady=(self._px(6), 0))
         ttk.Combobox(
-            line, textvariable=self.sort_var, state="readonly",
-            values=tuple(SORT_CHOICES), width=18,
-        ).grid(row=1, column=1, sticky="w", padx=(6, 0), pady=(6, 0))
-        row += 1
-
-        row = self._section(parent, "缩放", row)
-
-        ttk.Label(parent, text="模式").grid(row=row, column=0, sticky="w")
-        row += 1
+            number_box, textvariable=self.number_pos_var, state="readonly",
+            values=("后缀", "前缀"), width=8,
+        ).grid(row=3, column=1, sticky="w", padx=(self._px(6), self._px(12)),
+               pady=(self._px(6), 0))
+        ttk.Label(number_box, text="编号方向").grid(
+            row=3, column=2, sticky="w", pady=(self._px(6), 0))
         ttk.Combobox(
-            parent, textvariable=self.resize_mode_var, state="readonly",
-            values=tuple(RESIZE_CHOICES),
-        ).grid(row=row, column=0, sticky="ew")
-        row += 1
+            number_box, textvariable=self.number_order_var, state="readonly",
+            values=("升序", "降序"), width=8,
+        ).grid(row=3, column=3, sticky="w", padx=(self._px(6), 0),
+               pady=(self._px(6), 0))
 
-        ttk.Label(parent, text="数值").grid(
-            row=row, column=0, sticky="w", pady=(6, 0))
-        row += 1
-        ttk.Entry(parent, textvariable=self.resize_value_var).grid(
-            row=row, column=0, sticky="ew")
-        row += 1
+        self.number_preview_var = tk.StringVar(value="")
         ttk.Label(
-            parent, textvariable=self.resize_hint_var, foreground="#666",
-        ).grid(row=row, column=0, sticky="w")
-        row += 1
+            number_box, textvariable=self.number_preview_var,
+            foreground="#777",
+        ).grid(row=4, column=0, columnspan=4, sticky="w",
+               pady=(self._px(6), 0))
 
-        quality_line = ttk.Frame(parent)
-        quality_line.grid(row=row, column=0, sticky="ew", pady=(8, 0))
-        quality_line.columnconfigure(1, weight=1)
-        ttk.Label(quality_line, text="JPEG 质量").grid(
-            row=0, column=0, sticky="w")
         ttk.Label(
-            quality_line, textvariable=self.quality_value_var, width=4,
-            anchor="e",
-        ).grid(row=0, column=2, sticky="e")
-        row += 1
-        ttk.Scale(
-            parent, from_=QUALITY_MIN, to=QUALITY_MAX,
-            variable=self.quality_var, orient="horizontal",
-        ).grid(row=row, column=0, sticky="ew")
-        row += 1
+            f, textvariable=self.tab_summary_vars["rename"],
+            foreground="#333", wraplength=self._px(400),
+        ).grid(row=3, column=0, sticky="w", pady=(self._px(10), 0))
 
-        row = self._section(parent, "输出", row)
+    # ---------------------------------------------------------- 分区二
 
-        ttk.Label(parent, text="格式").grid(row=row, column=0, sticky="w")
-        row += 1
-        ttk.Combobox(
-            parent, textvariable=self.format_var, state="readonly",
-            values=tuple(FORMAT_CHOICES),
-        ).grid(row=row, column=0, sticky="ew")
-        row += 1
+    def _build_resize_tab(self, f: ttk.Frame) -> None:
+        ttk.Label(f, text="缩放方式").grid(row=0, column=0, sticky="w")
+        modes = ttk.Frame(f)
+        modes.grid(row=1, column=0, sticky="w", pady=(self._px(4), 0))
+        for index, (label, value) in enumerate(RESIZE_CHOICES.items()):
+            ttk.Radiobutton(
+                modes, text=label, value=label,
+                variable=self.resize_mode_var,
+            ).grid(row=0, column=index, padx=(0, self._px(14)))
 
-        ttk.Label(parent, text="输出文件夹").grid(
-            row=row, column=0, sticky="w", pady=(8, 0))
-        row += 1
-        folder_line = ttk.Frame(parent)
-        folder_line.grid(row=row, column=0, sticky="ew")
-        folder_line.columnconfigure(0, weight=1)
-        ttk.Entry(folder_line, textvariable=self.out_dir_var).grid(
-            row=0, column=0, sticky="ew")
-        browse_out = ttk.Button(
-            folder_line, text="浏览", command=self.browse_output)
-        browse_out.grid(row=0, column=1, padx=(6, 0))
-        self._busy_widgets.append(browse_out)
-        row += 1
+        value_line = ttk.Frame(f)
+        value_line.grid(row=2, column=0, sticky="w", pady=(self._px(10), 0))
+        ttk.Label(value_line, text="数值").grid(row=0, column=0, sticky="w")
+        ttk.Entry(
+            value_line, textvariable=self.resize_value_var, width=12,
+        ).grid(row=0, column=1, padx=(self._px(6), self._px(4)))
+        self.resize_unit_var = tk.StringVar(value="px")
         ttk.Label(
-            parent,
-            text=f"留空 = 每张源图片所在文件夹下的 {HANDLED_DIR_NAME}",
+            value_line, textvariable=self.resize_unit_var,
             foreground="#666",
-        ).grid(row=row, column=0, sticky="w")
-        row += 1
+        ).grid(row=0, column=2, sticky="w")
 
-        overwrite = ttk.Checkbutton(
-            parent, text="覆盖输出位置中的同名文件",
-            variable=self.overwrite_var)
-        overwrite.grid(row=row, column=0, sticky="w", pady=(8, 0))
-        row += 1
+        presets = ttk.Frame(f)
+        presets.grid(row=3, column=0, sticky="w", pady=(self._px(8), 0))
+        for index, (mode, value) in enumerate(RESIZE_PRESETS):
+            text = f"{value}%" if mode == "percent" else value
+            button = ttk.Button(
+                presets, text=text, width=6,
+                command=lambda m=mode, v=value: self._set_resize_preset(m, v),
+            )
+            button.grid(row=0, column=index, padx=(0, self._px(4)))
+            self._busy_widgets.append(button)
 
-        pdf_check = ttk.Checkbutton(
-            parent, text="同时合成 PDF",
-            variable=self.pdf_enabled_var)
-        pdf_check.grid(row=row, column=0, sticky="w", pady=(10, 0))
-        row += 1
+        ttk.Checkbutton(
+            f, text="允许将小于目标的图片放大",
+            variable=self.resize_upscale_var,
+        ).grid(row=4, column=0, sticky="w", pady=(self._px(10), 0))
 
-        pdf_line = ttk.Frame(parent)
-        pdf_line.grid(row=row, column=0, sticky="ew", pady=(4, 0))
-        pdf_line.columnconfigure(0, weight=1)
-        ttk.Entry(pdf_line, textvariable=self.pdf_path_var).grid(
-            row=0, column=0, sticky="ew")
-        browse_pdf = ttk.Button(
-            pdf_line, text="浏览", command=self.browse_pdf)
-        browse_pdf.grid(row=0, column=1, padx=(6, 0))
-        self._busy_widgets.append(browse_pdf)
-        row += 1
         ttk.Label(
-            parent,
-            text="PDF 路径留空时放在输出位置的 album.pdf",
-            foreground="#666",
-        ).grid(row=row, column=0, sticky="w")
+            f, textvariable=self.tab_summary_vars["resize"],
+            foreground="#333", wraplength=self._px(400),
+        ).grid(row=5, column=0, sticky="w", pady=(self._px(10), 0))
 
-    def _section(self, parent: ttk.Frame, title: str, row: int) -> int:
-        ttk.Label(parent, text=title, font=("", 10, "bold")).grid(
-            row=row, column=0, sticky="w",
-            pady=(self._px(12), self._px(2)))
-        return row + 1
+    # ---------------------------------------------------------- 分区三
 
-    def _build_status(self) -> None:
+    def _build_format_tab(self, f: ttk.Frame) -> None:
+        ttk.Label(f, text="输出格式").grid(row=0, column=0, sticky="w")
+        formats = ttk.Frame(f)
+        formats.grid(row=1, column=0, sticky="w", pady=(self._px(4), 0))
+        for index, (label, value) in enumerate(FORMAT_CHOICES.items()):
+            ttk.Radiobutton(
+                formats, text=label, value=label,
+                variable=self.format_var,
+            ).grid(row=0, column=index, padx=(0, self._px(14)))
+
+        quality_line = ttk.Frame(f)
+        quality_line.grid(row=2, column=0, sticky="w", pady=(self._px(12), 0))
+        ttk.Label(quality_line, text="质量").grid(row=0, column=0, sticky="w")
+        self.quality_spin = ttk.Spinbox(
+            quality_line, from_=1, to=100, width=6,
+            textvariable=self.quality_var,
+        )
+        self.quality_spin.grid(row=0, column=1, padx=(self._px(6), self._px(4)))
+        ttk.Label(quality_line, text="%").grid(row=0, column=2, sticky="w")
+        self.quality_hint_var = tk.StringVar(value="推荐 85–95")
+        ttk.Label(
+            quality_line, textvariable=self.quality_hint_var,
+            foreground="#777",
+        ).grid(row=0, column=3, padx=(self._px(10), 0))
+
+        ttk.Checkbutton(
+            f, text="自动把后缀换成新格式（.jpg / .png / .webp）",
+            variable=self.change_ext_var,
+        ).grid(row=3, column=0, sticky="w", pady=(self._px(12), 0))
+
+        ttk.Label(
+            f, textvariable=self.tab_summary_vars["format"],
+            foreground="#333", wraplength=self._px(400),
+        ).grid(row=4, column=0, sticky="w", pady=(self._px(10), 0))
+
+    # ---------------------------------------------------------- 分区四
+
+    def _build_pdf_tab(self, f: ttk.Frame) -> None:
+        ttk.Checkbutton(
+            f, text="统一页面宽度：均按最宽一张的宽度等比缩放",
+            variable=self.pdf_uniform_var,
+        ).grid(row=0, column=0, sticky="w")
+
+        ttk.Label(
+            f,
+            text="一图一页，页面尺寸默认 = 图片像素尺寸（1 px = 1 pt）；"
+                 "页序 = 左栏顺序。导出的是当前磁盘上的原图，"
+                 "不受另外三个分区设置影响。",
+            foreground="#666", wraplength=self._px(400),
+        ).grid(row=1, column=0, sticky="w", pady=(self._px(6), self._px(12)))
+
+        ttk.Label(f, text="输出 PDF").grid(row=2, column=0, sticky="w")
+        path_line = ttk.Frame(f)
+        path_line.grid(row=3, column=0, sticky="ew")
+        path_line.columnconfigure(0, weight=1)
+        ttk.Entry(
+            path_line, textvariable=self.pdf_path_var,
+        ).grid(row=0, column=0, sticky="ew")
+        browse = ttk.Button(
+            path_line, text="浏览", command=self.browse_pdf)
+        browse.grid(row=0, column=1, padx=(self._px(6), 0))
+        self._busy_widgets.append(browse)
+
+        ttk.Label(
+            f,
+            text="留空 = 第一张图片所在文件夹下的 "
+                 "<文件夹名>_合并_<日期>.pdf（自动避让已有文件）",
+            foreground="#777", wraplength=self._px(400),
+        ).grid(row=4, column=0, sticky="w", pady=(self._px(4), 0))
+
+        ttk.Label(
+            f, textvariable=self.tab_summary_vars["pdf"],
+            foreground="#333", wraplength=self._px(400),
+        ).grid(row=5, column=0, sticky="w", pady=(self._px(12), 0))
+
+    # ------------------------------------------------------------ 底栏
+
+    def _build_bottom(self) -> None:
         bar = ttk.Frame(
             self.root, padding=self._pad(10, 4, 10, 8))
         bar.pack(side="bottom", fill="x")
         bar.columnconfigure(0, weight=1)
 
         self.status_var = tk.StringVar(
-            value="只处理 JPG / PNG；结果写入输出文件夹，源文件不会被修改")
+            value="四个分区共用左侧文件池；前三个分区可选择原位复写或另存副本")
         ttk.Label(bar, textvariable=self.status_var).grid(
             row=0, column=0, sticky="w")
 
         self.progress = ttk.Progressbar(
-            bar, length=self._px(200), mode="determinate")
+            bar, length=self._px(190), mode="determinate")
         self.progress.grid(
-            row=0, column=1,
-            padx=(self._px(10), self._px(8)))
+            row=0, column=1, padx=(self._px(10), self._px(8)))
 
         self.cancel_button = ttk.Button(
             bar, text="取消", command=self.cancel, state="disabled")
         self.cancel_button.grid(row=0, column=2)
 
-        self.execute_button = ttk.Button(
-            bar, text="执行", command=self.execute)
-        self.execute_button.grid(
-            row=0, column=3, padx=(self._px(8), 0))
         self.preview_button = ttk.Button(
             bar, text="预览", command=self.preview)
         self.preview_button.grid(
+            row=0, column=3, padx=(self._px(8), 0))
+
+        self.execute_button = ttk.Button(
+            bar, text=RUN_LABELS["rename"], command=self.execute)
+        self.execute_button.grid(
             row=0, column=4, padx=(self._px(8), 0))
 
-        self._busy_widgets.extend([self.execute_button, self.preview_button])
+        self.output_frame = ttk.Frame(bar)
+        self.output_frame.grid(
+            row=1, column=0, columnspan=5, sticky="ew",
+            pady=(self._px(6), 0))
+        self.output_frame.columnconfigure(4, weight=1)
+
+        self.output_mode_label = ttk.Label(
+            self.output_frame, text="输出方式")
+        self.output_mode_label.grid(row=0, column=0, sticky="w")
+        self.in_place_radio = ttk.Radiobutton(
+            self.output_frame, text="原位复写（覆盖源文件）",
+            value=True, variable=self.in_place_var)
+        self.in_place_radio.grid(row=0, column=1, padx=(self._px(8), 0))
+        self.copy_radio = ttk.Radiobutton(
+            self.output_frame, text="另存到文件夹",
+            value=False, variable=self.in_place_var)
+        self.copy_radio.grid(row=0, column=2, padx=(self._px(8), self._px(10)))
+
+        self.out_dir_entry = ttk.Entry(
+            self.output_frame, textvariable=self.out_dir_var)
+        self.out_dir_entry.grid(row=0, column=3, columnspan=2, sticky="ew")
+        self.browse_out_button = ttk.Button(
+            self.output_frame, text="浏览", command=self.browse_output)
+        self.browse_out_button.grid(
+            row=0, column=5, padx=(self._px(6), self._px(10)))
+        self.overwrite_check = ttk.Checkbutton(
+            self.output_frame, text="覆盖同名文件",
+            variable=self.overwrite_var)
+        self.overwrite_check.grid(row=0, column=6, sticky="w")
+
+        ttk.Label(
+            self.output_frame,
+            textvariable=self.output_hint_var,
+            foreground="#777",
+        ).grid(row=1, column=0, columnspan=7, sticky="w",
+               pady=(self._px(4), 0))
+
+        self._busy_widgets.extend([
+            self.in_place_radio, self.copy_radio,
+            self.out_dir_entry, self.browse_out_button,
+            self.overwrite_check, self.preview_button,
+            self.execute_button,
+        ])
 
     # ------------------------------------------------------------ 事件循环
 
@@ -512,7 +865,21 @@ class App:
         elif kind == "job_done":
             self._on_job_done(event[1])
 
-    # ------------------------------------------------------------ 添加/清空
+    # ------------------------------------------------------------ 扫描/合并
+
+    def _current_tab(self) -> str:
+        try:
+            index = self.notebook.index(self.notebook.select())
+        except tk.TclError:
+            return "rename"
+        if 0 <= index < len(TAB_IDS):
+            return TAB_IDS[index]
+        return "rename"
+
+    def _on_tab_changed(self, _event: object = None) -> None:
+        if self._building or self._closed:
+            return
+        self._refresh_all()
 
     def add_files(self) -> None:
         names = filedialog.askopenfilenames(
@@ -532,19 +899,24 @@ class App:
         self._reset_progress()
         self.status_var.set("正在扫描图片…")
         self.cancel_event = threading.Event()
+        recursive = self.recursive_var.get()
         threading.Thread(
             target=self._scan_worker,
-            args=(paths, self.cancel_event),
+            args=(paths, recursive, self.cancel_event),
             daemon=True,
         ).start()
 
     def _scan_worker(
-        self, paths: list[Path], cancel: threading.Event
+        self,
+        paths: list[Path],
+        recursive: bool,
+        cancel: threading.Event,
     ) -> None:
         photos: list[Photo] = []
         skipped = 0
         try:
-            found = collect_images(paths, should_stop=cancel.is_set)
+            found = collect_images(
+                paths, recursive=recursive, should_stop=cancel.is_set)
             total = len(found)
             for index, path in enumerate(found, 1):
                 if cancel.is_set():
@@ -566,6 +938,7 @@ class App:
     ) -> None:
         added = self._merge_photos(photos)
         self._set_busy(False)
+        self._refresh_all()
         total = len(self.photos)
         if canceled:
             text = f"已取消扫描：新增 {added} 个，共 {total} 个"
@@ -584,10 +957,11 @@ class App:
                 continue
             known.add(key)
             self.photos.append(photo)
+            self.selected.add(key)
             added += 1
         if added:
             self.plan = None
-            self._refresh_rows()
+            self._apply_sort()
         return added
 
     def remove_selected(self) -> None:
@@ -598,16 +972,18 @@ class App:
             self.status_var.set("先在列表里选中要移除的文件")
             return
         before = len(self.photos)
+        removed_keys = {path_key(tree_id) for tree_id in selected}
         self.photos = [
             photo for photo in self.photos
-            if str(photo.path) not in selected
+            if path_key(photo.path) not in removed_keys
         ]
+        self.selected -= removed_keys
         removed = before - len(self.photos)
         if not removed:
             return
         self.plan = None
         self.detail_var.set("")
-        self._refresh_rows()
+        self._refresh_all()
         self.status_var.set(
             f"已从列表移除 {removed} 个文件（共 {len(self.photos)} 个），"
             "磁盘文件未删除")
@@ -615,162 +991,723 @@ class App:
     def clear(self) -> None:
         if self.busy:
             return
+        if self.photos and not messagebox.askyesno(
+                "清空文件池", "清空文件池？四个分区的设置都会保留。"):
+            return
         self.photos.clear()
+        self.selected.clear()
         self.plan = None
-        self.tree.delete(*self.tree.get_children())
         self.detail_var.set("")
+        self.sort_var.set("文件名（自然排序）")
+        self.order_var.set("升序")
+        self._auto_sort_mode = "name"
+        self._auto_sort_order = "asc"
         self._reset_progress()
-        self.status_var.set("已清空")
+        self._refresh_all()
+        self.status_var.set("已清空文件池")
 
-    # ------------------------------------------------------------ 列表
+    # ------------------------------------------------------------ 勾选/排序
+
+    def _set_all_selected(self, selected: bool) -> None:
+        if self.busy:
+            return
+        if selected:
+            self.selected = {path_key(photo.path) for photo in self.photos}
+        else:
+            self.selected.clear()
+        self._refresh_all()
+
+    def _invert_selection(self) -> None:
+        if self.busy:
+            return
+        self.selected = {
+            path_key(photo.path) for photo in self.photos
+            if path_key(photo.path) not in self.selected
+        }
+        self._refresh_all()
+
+    def _toggle_row(self, tree_id: str) -> None:
+        if self.busy:
+            return
+        key = path_key(tree_id)
+        if key in self.selected:
+            self.selected.discard(key)
+        else:
+            self.selected.add(key)
+        self._refresh_all()
+
+    def _on_tree_click(self, event: tk.Event) -> str | None:
+        region = self.tree.identify("region", event.x, event.y)
+        column = self.tree.identify_column(event.x)
+        row = self.tree.identify_row(event.y)
+        if region == "cell" and column == "#1" and row:
+            self._toggle_row(row)
+            return "break"
+        return None
+
+    def _on_tree_space(self, _event: tk.Event) -> str:
+        if self.busy:
+            return "break"
+        keys = {path_key(tree_id) for tree_id in self.tree.selection()}
+        if not keys:
+            return "break"
+        for key in keys:
+            if key in self.selected:
+                self.selected.discard(key)
+            else:
+                self.selected.add(key)
+        self._refresh_all()
+        return "break"
+
+    def _selected_photos(self) -> list[Photo]:
+        return [
+            photo for photo in self.photos
+            if path_key(photo.path) in self.selected
+        ]
+
+    def _apply_sort(self) -> None:
+        if self.sort_var.get() == "手动排序":
+            return
+        mode = SORT_CHOICES.get(self.sort_var.get(), "name")
+        descending = ORDER_CHOICES.get(self.order_var.get(), "asc") == "desc"
+        self.photos = sort_photos(self.photos, mode, descending)
+
+    def _on_sort_changed(self, _event: object = None) -> None:
+        if self.busy:
+            return
+        if self.sort_var.get() == "手动排序":
+            self._enter_manual()
+        else:
+            self._auto_sort_mode = SORT_CHOICES.get(
+                self.sort_var.get(), "name")
+            self._auto_sort_order = ORDER_CHOICES.get(
+                self.order_var.get(), "asc")
+            self._apply_sort()
+        self._refresh_all()
+
+    def _enter_manual(self) -> None:
+        if self.sort_var.get() == "手动排序":
+            return
+        self._auto_sort_mode = SORT_CHOICES.get(self.sort_var.get(), "name")
+        self._auto_sort_order = ORDER_CHOICES.get(
+            self.order_var.get(), "asc")
+        self.sort_var.set("手动排序")
+        self.status_var.set(
+            "已切换到手动排序：用上移/下移或 Alt+↑/↓ 调整，"
+            "排序下拉可切回自动排序")
+
+    def _move_current(self, delta: int) -> None:
+        if self.busy or not self.photos:
+            return
+        focus = self.tree.focus()
+        if not focus:
+            selection = self.tree.selection()
+            focus = selection[0] if selection else ""
+        if not focus:
+            self.status_var.set("先点选一行，再上移/下移")
+            return
+        key = path_key(focus)
+        index = next(
+            (i for i, photo in enumerate(self.photos)
+             if path_key(photo.path) == key),
+            None,
+        )
+        if index is None:
+            return
+        target = index + delta
+        if target < 0 or target >= len(self.photos):
+            return
+        if self.sort_var.get() != "手动排序":
+            self._enter_manual()
+            # 进入手动排序后位置不变，按当前下标继续移动
+        photo = self.photos.pop(index)
+        self.photos.insert(target, photo)
+        self._refresh_all()
+        try:
+            self.tree.selection_set(focus)
+            self.tree.focus(focus)
+            self.tree.see(focus)
+        except tk.TclError:
+            pass
+
+    def _reset_order(self) -> None:
+        if self.busy:
+            return
+        mode = self._auto_sort_mode
+        order = self._auto_sort_order
+        self.sort_var.set(mode)
+        self.order_var.set(order)
+        self._apply_sort()
+        self._refresh_all()
+        self.status_var.set("已恢复自动排序")
+
+    # ------------------------------------------------------------ 计划
+
+    def _read_int(self, variable: tk.StringVar, default: int) -> int:
+        try:
+            return int(variable.get().strip())
+        except (ValueError, tk.TclError):
+            return default
+
+    def _read_rename_rule(self) -> tuple[RenameRule, list[str]]:
+        errors: list[str] = []
+        for label, variable in (
+            ("起始值", self.number_start_var),
+            ("步长", self.number_step_var),
+            ("补零位数", self.number_pad_var),
+        ):
+            try:
+                int(variable.get().strip())
+            except (ValueError, tk.TclError):
+                errors.append(f"编号{label}必须是整数")
+
+        rule = RenameRule(
+            replace_on=self.replace_on_var.get(),
+            find=self.find_var.get(),
+            replace_with=self.replace_with_var.get(),
+            use_regex=self.regex_var.get(),
+            case_sensitive=self.case_var.get(),
+            prefix_on=self.prefix_on_var.get(),
+            prefix=self.prefix_var.get(),
+            number_on=self.number_on_var.get(),
+            start_at=self._read_int(self.number_start_var, 1),
+            step_by=self._read_int(self.number_step_var, 1),
+            pad_to=self._read_int(self.number_pad_var, 3),
+            number_order=(
+                "desc" if self.number_order_var.get() == "降序" else "asc"),
+            number_pos=(
+                "prefix" if self.number_pos_var.get() == "前缀" else "suffix"),
+            number_sep=self.number_sep_var.get(),
+        )
+        errors.extend(validate_rename_rule(rule))
+        return rule, errors
+
+    def _read_resize_spec(self) -> tuple[ResizeSpec, list[str]]:
+        mode = RESIZE_CHOICES.get(self.resize_mode_var.get(), "width")
+        spec = ResizeSpec(
+            mode=mode,
+            value=self.resize_value_var.get().strip(),
+            allow_upscale=self.resize_upscale_var.get(),
+        )
+        problem = validate_resize_spec(spec)
+        return spec, [problem] if problem else []
+
+    def _read_format_spec(self) -> tuple[FormatSpec, list[str]]:
+        errors: list[str] = []
+        fmt = FORMAT_CHOICES.get(self.format_var.get(), "jpeg")
+        try:
+            quality = int(self.quality_var.get())
+        except (ValueError, tk.TclError):
+            quality = QUALITY_DEFAULT
+            errors.append("质量必须是 1–100 的整数")
+        spec = FormatSpec(
+            format=fmt,
+            quality=max(1, min(100, quality)),
+            change_ext=self.change_ext_var.get(),
+        )
+        problem = validate_format_spec(spec)
+        if problem:
+            errors.append(problem)
+        return spec, errors
+
+    def _read_output_mode(self) -> tuple[bool, Path | None, bool, list[str]]:
+        errors: list[str] = []
+        in_place = bool(self.in_place_var.get())
+        out_dir: Path | None = None
+        raw = self.out_dir_var.get().strip()
+        if not in_place and raw:
+            out_dir = Path(raw).expanduser()
+            if out_dir.exists() and not out_dir.is_dir():
+                errors.append("另存文件夹是一个文件，不是文件夹")
+        return in_place, out_dir, bool(self.overwrite_var.get()), errors
+
+    def _read_pdf_path(self, selected: list[Photo]) -> tuple[Path, list[str]]:
+        raw = self.pdf_path_var.get().strip()
+        if raw:
+            path = Path(raw).expanduser()
+            if path.suffix.lower() != ".pdf":
+                path = Path(str(path) + ".pdf")
+            return path, []
+        try:
+            return default_pdf_path(selected), []
+        except ImageToolboxError as exc:
+            return Path("album.pdf"), [str(exc)]
+
+    def _recompute_plan(self) -> None:
+        tab = self._current_tab()
+        selected = self._selected_photos()
+        self.plan_tab = tab
+        self.plan_errors = []
+        self.pdf_target = None
+
+        if not selected:
+            self.plan = []
+            return
+
+        if tab == "pdf":
+            path, errors = self._read_pdf_path(selected)
+            self.pdf_target = path
+            self.plan_errors = errors
+            if errors:
+                self.plan = []
+            else:
+                self.plan = plan_pdf(
+                    selected, path,
+                    uniform_width=self.pdf_uniform_var.get(),
+                    overwrite=self.overwrite_var.get())
+            return
+
+        in_place, out_dir, overwrite, errors = self._read_output_mode()
+        if tab == "rename":
+            rule, rule_errors = self._read_rename_rule()
+            errors.extend(rule_errors)
+            if not errors:
+                self.plan = plan_rename(
+                    selected, rule, in_place, out_dir, overwrite)
+        elif tab == "resize":
+            spec, spec_errors = self._read_resize_spec()
+            errors.extend(spec_errors)
+            if not errors:
+                self.plan = plan_resize(
+                    selected, spec, in_place, out_dir, overwrite)
+        else:
+            spec, spec_errors = self._read_format_spec()
+            errors.extend(spec_errors)
+            if not errors:
+                self.plan = plan_format(
+                    selected, spec, in_place, out_dir, overwrite)
+
+        if errors:
+            self.plan = []
+        self.plan_errors = errors
+
+    def _refresh_all(self) -> None:
+        self._refresh_job = None
+        if self._building or self._closed:
+            return
+        self._update_dynamic_states()
+        self._recompute_plan()
+        self._refresh_rows()
+        self._refresh_summaries()
+        self._refresh_chrome()
+        self._show_selected_detail()
+
+    # ------------------------------------------------------------ 列表刷新
+
+    def _result_text(self, tab: str, item: PlanItem) -> str:
+        if tab == "rename":
+            if not item.changed:
+                return "（不变）"
+            return item.new_name
+        if tab == "resize":
+            if item.target_size is None:
+                return ""
+            width, height = item.target_size
+            text = f"{width}×{height}"
+            if not item.changed:
+                text += "（不变）"
+            return text
+        if tab == "format":
+            return item.new_name
+        if tab == "pdf":
+            if item.page_size is None:
+                return f"第 {item.page_index} 页"
+            width, height = item.page_size
+            return f"第 {item.page_index} 页 · {width:.0f}×{height:.0f} pt"
+        return ""
 
     def _refresh_rows(self) -> None:
+        selected_rows = set(self.tree.selection())
         self.tree.delete(*self.tree.get_children())
+        tab = self._current_tab()
         by_source = {
             path_key(item.photo.path): item
             for item in (self.plan or [])
         }
 
         for photo in self.photos:
-            item = by_source.get(path_key(photo.path))
-            if item is None:
-                values = (photo.path.name, photo.size_label, "", "")
-                tags: tuple[str, ...] = ()
+            key = path_key(photo.path)
+            picked = "✓" if key in self.selected else ""
+            item = by_source.get(key)
+            result = self._result_text(tab, item) if item else ""
+            status = item.status_label if item else ""
+            if key not in self.selected:
+                tag = "off"
+            elif item is not None and item.problem:
+                tag = "bad"
+            elif item is not None and item.status == STATUS_SKIP:
+                tag = "skip"
+            elif item is not None:
+                tag = "ok"
             else:
-                values = (
-                    photo.path.name,
-                    photo.size_label,
-                    item.target.name,
-                    item.status_label,
-                )
-                tags = ("ok",) if item.ok else ("bad",)
+                tag = "off"
             self.tree.insert(
-                "", "end", iid=str(photo.path), values=values, tags=tags)
+                "", "end", iid=str(photo.path),
+                values=(picked, photo.path.name, photo.size_label,
+                        result, status),
+                tags=(tag,),
+            )
 
-    def _plan_item_for(self, tree_id: str) -> PlanItem | None:
-        key = path_key(tree_id)
-        for item in self.plan or []:
-            if path_key(item.photo.path) == key:
-                return item
-        return None
+        for tree_id in selected_rows:
+            try:
+                self.tree.selection_add(tree_id)
+            except tk.TclError:
+                pass
 
     def _show_selected_detail(self, _event: object = None) -> None:
         selection = self.tree.selection()
         if not selection:
-            self.detail_var.set("")
+            self.detail_var.set(
+                "勾选左侧文件后，右侧分区会显示处理结果；"
+                "选中一行可查看完整路径")
+            return
+        if len(selection) > 1:
+            self.detail_var.set(f"已选中 {len(selection)} 行")
             return
         tree_id = selection[0]
-        item = self._plan_item_for(tree_id)
+        item = next(
+            (candidate for candidate in (self.plan or [])
+             if path_key(candidate.photo.path) == path_key(tree_id)),
+            None,
+        )
         if item is None:
-            self.detail_var.set(f"{tree_id}（尚未预览）")
+            self.detail_var.set(f"{tree_id}（未参与当前分区）")
             return
         text = f"{tree_id}   →   {item.target}"
         if item.message:
             text += f"   [{item.status_label}] {item.message}"
         self.detail_var.set(text)
 
-    # ------------------------------------------------------------ 预览
+    # ------------------------------------------------------------ 摘要
+
+    def _refresh_summaries(self) -> None:
+        tab = self._current_tab()
+        selected = self._selected_photos()
+        plan = self.plan or []
+
+        if tab == "rename":
+            changed = sum(1 for item in plan if item.changed and item.ok)
+            conflicts = sum(
+                1 for item in plan if item.status == "conflict")
+            number_on = self.number_on_var.get()
+            if number_on:
+                width = max(1, min(12, self._read_int(
+                    self.number_pad_var, 3)))
+                start = self._read_int(self.number_start_var, 1)
+                step = self._read_int(self.number_step_var, 1)
+                sep = self.number_sep_var.get()
+                prefix = self.number_pos_var.get() == "前缀"
+                first = str(max(0, start)).zfill(width)
+                second = str(max(0, start + step)).zfill(width)
+                if prefix:
+                    sample = f"{sep}{first}、{sep}{second}"
+                else:
+                    sample = f"{first}{sep}、{second}{sep}"
+                self.number_preview_var.set(f"编号长这样：{sample}")
+            else:
+                self.number_preview_var.set("勾选后才能填写编号参数。")
+
+            if not selected:
+                text = "先勾选要处理的图片。"
+            elif self.plan_errors:
+                text = "参数有误：" + "；".join(self.plan_errors)
+            elif not (
+                self.replace_on_var.get()
+                or self.prefix_on_var.get()
+                or self.number_on_var.get()
+            ):
+                text = "还没有启用任何规则，文件名不会改变。"
+            else:
+                text = (
+                    f"共 {len(selected)} 张，其中 {changed} 个文件名会变。"
+                )
+                if conflicts:
+                    text += f" ⚠ 有 {conflicts} 个重名，无法执行。"
+            self.tab_summary_vars["rename"].set(text)
+
+        elif tab == "resize":
+            if not selected:
+                text = "先勾选要处理的图片。"
+            elif self.plan_errors:
+                text = "参数有误：" + "；".join(self.plan_errors)
+            else:
+                sample_photo = selected[0]
+                result = compute_target(
+                    sample_photo.width, sample_photo.height,
+                    self._read_resize_spec()[0])
+                text = (
+                    f"以「{sample_photo.path.name}」为例："
+                    f"{sample_photo.width}×{sample_photo.height} → "
+                    f"{result.width}×{result.height}。"
+                )
+                changed = sum(1 for item in plan if item.actionable)
+                skipped = sum(
+                    1 for item in plan if item.status == STATUS_SKIP)
+                blocked = sum(
+                    1 for item in plan
+                    if item.status == STATUS_SKIP
+                    and "禁止放大" in item.message)
+                text += f" 共 {len(selected)} 张：{changed} 张会改尺寸，"
+                text += f"{skipped} 张保持不变"
+                if blocked:
+                    text += f"（其中 {blocked} 张因禁止放大而保持原尺寸）"
+                text += "。"
+            self.tab_summary_vars["resize"].set(text)
+
+        elif tab == "format":
+            spec = self._read_format_spec()[0]
+            label = FORMAT_LABELS.get(spec.format, spec.format)
+            if not selected:
+                text = "先勾选要处理的图片。"
+            elif self.plan_errors:
+                text = "参数有误：" + "；".join(self.plan_errors)
+            else:
+                same = sum(
+                    1 for photo in selected
+                    if photo.image_format == spec.format)
+                text = f"已选 {len(selected)} 张 → {label}"
+                if spec.format != "png":
+                    text += f"（质量 {spec.quality}%）"
+                text += "。"
+                if same:
+                    text += f" 其中 {same} 张本来就是 {label}，会重新编码一遍。"
+                if spec.change_ext:
+                    text += f" 后缀会改成 {FORMAT_EXTENSIONS[spec.format]}。"
+                else:
+                    text += " 后缀保持不变。"
+                if spec.format == "jpeg":
+                    text += " JPEG 不支持透明，透明区域会垫白底。"
+            self.tab_summary_vars["format"].set(text)
+
+        else:
+            if not selected:
+                text = "先勾选要合并的图片。"
+            elif self.plan_errors:
+                text = "参数有误：" + "；".join(self.plan_errors)
+            else:
+                uniform = self.pdf_uniform_var.get()
+                width = 0
+                if uniform:
+                    width = max(
+                        (photo.width for photo in selected
+                         if photo.width > 0), default=0)
+                pixels = 0.0
+                for item in plan:
+                    if item.page_size:
+                        pixels += item.page_size[0] * item.page_size[1]
+                estimate = pixels * 0.5
+                text = f"共 {len(selected)} 页"
+                if width:
+                    text += f"，统一宽度 {width} pt"
+                if estimate:
+                    text += f"，粗估 {estimate / (1024 * 1024):.1f} MB"
+                text += f"。输出：{self.pdf_target or '（未定）'}"
+            self.tab_summary_vars["pdf"].set(text)
+
+    # ------------------------------------------------------------ 界面状态
+
+    def _refresh_chrome(self) -> None:
+        selected_count = len(self.selected)
+        self.stat_var.set(
+            f"共 {len(self.photos)} 张 · 已选 {selected_count}")
+
+        tab = self._current_tab()
+        self.tab_hint_var.set(TAB_HINTS.get(tab, ""))
+        self.execute_button.configure(text=RUN_LABELS.get(tab, "执行"))
+
+        if tab == "pdf":
+            self.output_hint_var.set(
+                "PDF 路径留空时自动命名；已存在的 PDF 需要勾选“覆盖同名文件”")
+            for widget in (
+                self.output_mode_label, self.in_place_radio,
+                self.copy_radio, self.out_dir_entry,
+                self.browse_out_button,
+            ):
+                widget.grid_remove()
+        else:
+            for widget in (
+                self.output_mode_label, self.in_place_radio,
+                self.copy_radio, self.out_dir_entry,
+                self.browse_out_button,
+            ):
+                widget.grid()
+            if self.in_place_var.get():
+                self.output_hint_var.set(
+                    "原位复写不可撤销，执行前会确认一次；"
+                    "重命名只改文件名，缩放/转格式会覆盖源文件内容")
+            else:
+                self.output_hint_var.set(
+                    "另存副本不会修改源文件；文件夹留空 = 源目录下的 handled")
+        self._update_dynamic_states()
+
+    def _update_dynamic_states(self) -> None:
+        if self._building:
+            return
+        busy = self.busy
+        tab = self._current_tab()
+        manual = self.sort_var.get() == "手动排序"
+
+        try:
+            self.order_box.configure(
+                state="disabled" if busy or manual else "readonly")
+            self.move_up_button.configure(
+                state="disabled" if busy or not manual or not self.photos
+                else "normal")
+            self.move_down_button.configure(
+                state="disabled" if busy or not manual or not self.photos
+                else "normal")
+            self.reset_order_button.configure(
+                state="disabled" if busy or not manual else "normal")
+        except tk.TclError:
+            pass
+
+        is_png = FORMAT_CHOICES.get(self.format_var.get(), "jpeg") == "png"
+        try:
+            self.quality_spin.configure(
+                state="disabled" if busy or is_png else "normal")
+        except (tk.TclError, AttributeError):
+            pass
+        self.quality_hint_var.set(
+            "PNG 是无损格式，没有质量参数" if is_png else "推荐 85–95")
+
+        self.resize_unit_var.set(
+            "%" if self.resize_mode_var.get() == "按百分比" else "px")
+
+        in_place = bool(self.in_place_var.get())
+        pdf_tab = tab == "pdf"
+        try:
+            self.out_dir_entry.configure(
+                state="disabled" if busy or pdf_tab or in_place else "normal")
+            self.browse_out_button.configure(
+                state="disabled" if busy or pdf_tab or in_place else "normal")
+            self.overwrite_check.configure(
+                state="disabled"
+                if busy or (not pdf_tab and in_place) else "normal")
+            self.in_place_radio.configure(
+                state="disabled" if busy or pdf_tab else "normal")
+            self.copy_radio.configure(
+                state="disabled" if busy or pdf_tab else "normal")
+        except tk.TclError:
+            pass
+
+        try:
+            self.sort_box.configure(
+                state="disabled" if busy else "readonly")
+        except (tk.TclError, AttributeError):
+            pass
+
+        try:
+            self.execute_button.configure(
+                state="disabled" if busy or not self.photos else "normal")
+            self.preview_button.configure(
+                state="disabled" if busy or not self.photos else "normal")
+        except tk.TclError:
+            pass
+
+    # ------------------------------------------------------------ 预览/执行
 
     def preview(self) -> None:
         if self.busy:
             return
         if not self.photos:
-            self.status_var.set("先添加 JPG / PNG 文件")
+            self.status_var.set("先添加 JPG / PNG / WebP 文件")
             return
-        settings = self._read_settings()
-        if settings is None:
-            return
-
-        try:
-            self.plan = plan_outputs(
-                self.photos, settings.template, settings.start_index,
-                settings.sort_mode, settings.out_dir, settings.out_format,
-                settings.overwrite)
-        except Exception as exc:                            # noqa: BLE001
-            messagebox.showerror("预览失败", str(exc))
+        if not self.selected:
+            self.status_var.set("先在左侧勾选要处理的图片")
             return
 
+        self._recompute_plan()
         self._refresh_rows()
-        ready, bad = plan_counts(self.plan)
-        text = f"{len(self.plan)} 个文件：{ready} 个可以执行"
+        self._refresh_summaries()
+        if self.plan_errors:
+            messagebox.showerror("参数有误", "\n".join(self.plan_errors))
+            self.status_var.set("参数有误，无法预览")
+            return
+
+        plan = self.plan or []
+        ready, bad = plan_counts(plan)
+        skipped = sum(1 for item in plan if item.status == STATUS_SKIP)
+        text = f"{len(plan)} 个文件：{ready} 个可以执行"
+        if skipped:
+            text += f"，{skipped} 个无需处理"
         if bad:
             text += f"，{bad} 个有问题（红色行）"
-        existing = sum(
-            1 for item in self.plan if item.ok and item.target.exists())
-        if settings.overwrite and existing:
-            text += f"；将覆盖 {existing} 个已有文件"
         self.status_var.set(text)
 
-        first_problem = next(
-            (item for item in self.plan if not item.ok), None)
+        first_problem = next((item for item in plan if item.problem), None)
         if first_problem is not None:
             tree_id = str(first_problem.photo.path)
-            self.tree.selection_set(tree_id)
-            self.tree.see(tree_id)
-
-    # ------------------------------------------------------------ 执行
+            try:
+                self.tree.selection_set(tree_id)
+                self.tree.see(tree_id)
+            except tk.TclError:
+                pass
 
     def execute(self) -> None:
         if self.busy:
             return
         if not self.photos:
-            self.status_var.set("先添加 JPG / PNG 文件")
+            self.status_var.set("先添加 JPG / PNG / WebP 文件")
             return
-        settings = self._read_settings()
-        if settings is None:
-            return
-
-        try:
-            plan = plan_outputs(
-                self.photos, settings.template, settings.start_index,
-                settings.sort_mode, settings.out_dir, settings.out_format,
-                settings.overwrite)
-        except Exception as exc:                            # noqa: BLE001
-            messagebox.showerror("无法执行", str(exc))
+        if not self.selected:
+            self.status_var.set("先在左侧勾选要处理的图片")
             return
 
-        self.plan = plan
-        self._refresh_rows()
-        problems = [item for item in plan if not item.ok]
+        self._recompute_plan()
+        if self.plan_errors:
+            messagebox.showerror("参数有误", "\n".join(self.plan_errors))
+            return
+
+        plan = self.plan or []
+        problems = [item for item in plan if item.problem]
         if problems:
             self._show_plan_errors(problems)
             return
 
-        # 输出位置留空时，PDF 默认放到第一张图所在 handled 文件夹
-        if (settings.pdf_enabled and settings.pdf_path is None
-                and plan):
-            settings = replace(
-                settings,
-                pdf_path=plan[0].target.parent / "album.pdf")
+        tab = self._current_tab()
+        actionable = sum(1 for item in plan if item.actionable)
+        skipped = sum(1 for item in plan if item.status == STATUS_SKIP)
+        if actionable == 0:
+            self.status_var.set(
+                "所有文件都无需处理" if skipped else "没有可执行的文件")
+            return
 
-        pdf_exists = False
-        if settings.pdf_enabled and settings.pdf_path is not None:
-            pdf_key = path_key(settings.pdf_path)
-            if any(path_key(item.target) == pdf_key for item in plan):
-                messagebox.showerror(
-                    "PDF 路径有误", "PDF 路径与某张输出图片相同，请换一个路径")
-                return
-            if any(path_key(photo.path) == pdf_key for photo in self.photos):
-                messagebox.showerror(
-                    "PDF 路径有误", "PDF 路径与某张源图片相同，会覆盖原图，"
-                    "请换一个路径")
-                return
-            pdf_exists = settings.pdf_path.exists()
-
-        existing = [item for item in plan if item.target.exists()]
-        if existing or pdf_exists:
-            parts = []
-            if existing:
-                parts.append(f"{len(existing)} 个输出文件已存在")
-            if pdf_exists:
-                parts.append("PDF 文件已存在")
+        if tab == "pdf":
+            target = self.pdf_target
+            overwrite_note = ""
+            if target is not None and target.exists():
+                overwrite_note = "\n\n目标 PDF 已存在，将被覆盖。"
             if not messagebox.askyesno(
+                "确认合并",
+                f"将把 {actionable} 张图片合并为 PDF：\n{target}"
+                f"{overwrite_note}\n\n是否继续？",
+            ):
+                return
+        elif self.in_place_var.get():
+            detail = {
+                "rename": "重命名会直接改变源文件名。",
+                "resize": "改分辨率会直接用缩放后的图片覆盖源文件。",
+                "format": "转格式会直接覆盖源文件；若勾选改后缀，旧文件会删除。",
+            }.get(tab, "")
+            if not messagebox.askyesno(
+                "确认原位复写",
+                f"即将直接修改 {actionable} 个源文件。\n\n"
+                f"{detail}\n\n此操作不可撤销，是否继续？",
+            ):
+                return
+        else:
+            existing = [
+                item for item in plan
+                if item.target.exists() and item.actionable
+            ]
+            if existing and not messagebox.askyesno(
                 "确认覆盖",
-                "，".join(parts) + "，继续会覆盖它们。\n是否继续？",
+                f"{len(existing)} 个输出文件已存在，继续会覆盖它们。\n"
+                "是否继续？",
             ):
                 return
 
-        self._start_job(plan, settings)
+        self._start_job(tab, plan)
 
     def _show_plan_errors(self, problems: list[PlanItem]) -> None:
         lines = []
@@ -783,64 +1720,177 @@ class App:
             lines.append(f"……另有 {len(problems) - 8} 个文件")
         messagebox.showerror(
             "无法执行",
-            "以下文件有问题：请修改模板或输出目录；"
-            "如果只是同名文件，可勾选“覆盖同名文件”。\n\n"
+            "以下文件有问题：请修改规则或输出位置。\n"
+            "另存副本时，若是输出位置已有同名文件，可勾选“覆盖同名文件”；"
+            "原位复写不会覆盖无关文件。\n\n"
             + "\n".join(lines),
         )
         first = problems[0]
         tree_id = str(first.photo.path)
-        self.tree.selection_set(tree_id)
-        self.tree.see(tree_id)
+        try:
+            self.tree.selection_set(tree_id)
+            self.tree.see(tree_id)
+        except tk.TclError:
+            pass
         ready, _bad = plan_counts(self.plan or [])
         self.status_var.set(
             f"{len(problems)} 个文件有问题，{ready} 个可以执行")
 
-    def _start_job(self, plan: list[PlanItem], settings: RunSettings) -> None:
+    # ------------------------------------------------------------ 后台任务
+
+    def _start_job(self, tab: str, plan: list[PlanItem]) -> None:
         self._set_busy(True)
         self.cancel_event = threading.Event()
-        self.progress.configure(
-            maximum=max(1, len(plan)), value=0)
+        self.progress.configure(maximum=max(1, len(plan)), value=0)
         self.status_var.set(f"开始处理：0/{len(plan)}")
-        threading.Thread(
-            target=self._run_worker,
-            args=(list(plan), settings, self.cancel_event),
-            daemon=True,
-        ).start()
 
-    @staticmethod
-    def _process_item(item: PlanItem, settings: RunSettings) -> Path:
-        """线程池里的单张处理入口；不碰 Tk，只做文件处理。"""
-        return process_photo(
-            item.photo, item.target, settings.spec,
-            settings.quality, settings.out_format)
+        if tab == "rename":
+            in_place = bool(self.in_place_var.get())
+            overwrite = bool(self.overwrite_var.get())
+            threading.Thread(
+                target=self._rename_worker,
+                args=(list(plan), in_place, overwrite, self.cancel_event),
+                daemon=True,
+            ).start()
+        elif tab == "pdf":
+            target = self.pdf_target
+            if target is None:
+                self._set_busy(False)
+                messagebox.showerror("PDF 路径有误", "没有可用的 PDF 路径")
+                return
+            threading.Thread(
+                target=self._pdf_worker,
+                args=(list(plan), target, bool(self.pdf_uniform_var.get()),
+                      self.cancel_event),
+                daemon=True,
+            ).start()
+        else:
+            spec = (
+                self._read_resize_spec()[0] if tab == "resize"
+                else self._read_format_spec()[0]
+            )
+            threading.Thread(
+                target=self._image_worker,
+                args=(tab, list(plan), spec,
+                      bool(self.in_place_var.get()),
+                      bool(self.overwrite_var.get()),
+                      self.cancel_event),
+                daemon=True,
+            ).start()
 
-    def _run_worker(
+    def _rename_worker(
         self,
         plan: list[PlanItem],
-        settings: RunSettings,
+        in_place: bool,
+        overwrite: bool,
+        cancel: threading.Event,
+    ) -> None:
+        try:
+            results = execute_rename(
+                plan, in_place, overwrite,
+                progress=lambda done, total, item: self.events.put((
+                    "job_progress", done, total,
+                    f"{done}/{total}  {item.photo.path.name}",
+                )),
+                should_stop=cancel.is_set,
+            )
+        except JobCancelled:
+            self.events.put(("job_done", {
+                "tab": "rename",
+                "in_place": in_place,
+                "canceled": True,
+                "total": len(plan),
+                "results": [],
+                "updates": [],
+            }))
+        except Exception as exc:                            # noqa: BLE001
+            self.events.put(("job_done", {
+                "tab": "rename",
+                "in_place": in_place,
+                "canceled": False,
+                "total": len(plan),
+                "results": [],
+                "updates": [],
+                "fatal": str(exc),
+            }))
+        else:
+            updates = [
+                (str(result.item.photo.path), str(result.path))
+                for result in results
+                if result.ok and result.path is not None
+                and str(result.path) != str(result.item.photo.path)
+            ]
+            self.events.put(("job_done", {
+                "tab": "rename",
+                "in_place": in_place,
+                "canceled": False,
+                "total": len(plan),
+                "results": results,
+                "updates": updates,
+            }))
+
+    def _image_worker(
+        self,
+        tab: str,
+        plan: list[PlanItem],
+        spec: ResizeSpec | FormatSpec,
+        in_place: bool,
+        overwrite: bool,
         cancel: threading.Event,
     ) -> None:
         total = len(plan)
-        # 按 plan 下标回填结果，保证 PDF 页序与预览顺序一致
-        produced: list[Path | None] = [None] * total
-        failures: list[dict[str, str]] = []
-        completed = 0
         lock = threading.Lock()
+        stats = {"completed": 0, "skipped": 0, "success": 0}
+        updates: list[tuple[str, str]] = []
+        failures: list[dict[str, str]] = []
         work: queue.Queue[tuple[int, PlanItem]] = queue.Queue()
         for index, item in enumerate(plan):
             work.put((index, item))
 
+        def report(item: PlanItem) -> None:
+            with lock:
+                stats["completed"] += 1
+                done = stats["completed"]
+            self.events.put((
+                "job_progress", done, total,
+                f"{done}/{total}  {item.photo.path.name}",
+            ))
+
         def worker() -> None:
-            nonlocal completed
             try:
                 while not cancel.is_set():
                     try:
-                        index, item = work.get_nowait()
+                        _index, item = work.get_nowait()
                     except queue.Empty:
                         return
 
+                    if item.status == STATUS_SKIP:
+                        with lock:
+                            stats["skipped"] += 1
+                        report(item)
+                        continue
+                    if not item.actionable:
+                        with lock:
+                            failures.append({
+                                "path": str(item.photo.path),
+                                "error": item.message or item.status_label,
+                            })
+                        report(item)
+                        continue
+
                     try:
-                        path = self._process_item(item, settings)
+                        if tab == "resize":
+                            path = process_photo(
+                                item.photo, item.target,
+                                resize_spec=spec,
+                                in_place=in_place,
+                                overwrite=overwrite)
+                        else:
+                            path = process_photo(
+                                item.photo, item.target,
+                                format_spec=spec,
+                                in_place=in_place,
+                                overwrite=overwrite)
                     except Exception as exc:                # noqa: BLE001
                         with lock:
                             failures.append({
@@ -848,93 +1898,138 @@ class App:
                                 "error": str(exc),
                             })
                     else:
-                        # 不同下标互不重叠，列表写入不需要加锁
-                        produced[index] = path
-
-                    # 计数、事件入队放在同一把锁里，保证进度不会倒退
-                    with lock:
-                        completed += 1
-                        done = completed
-                        self.events.put((
-                            "job_progress", done, total,
-                            f"{done}/{total}  {item.photo.path.name}",
-                        ))
+                        with lock:
+                            stats["success"] += 1
+                        if in_place:
+                            with lock:
+                                updates.append(
+                                    (str(item.photo.path), str(path)))
+                    report(item)
             except Exception as exc:                        # noqa: BLE001
                 with lock:
                     failures.append({
                         "path": "<线程>", "error": str(exc)})
 
+        workers = [
+            threading.Thread(
+                target=worker,
+                name=f"imgtoolbox-process-{number}",
+                daemon=True,
+            )
+            for number in range(min(PROCESS_WORKERS, max(1, total)))
+        ]
+        for thread in workers:
+            thread.start()
+        for thread in workers:
+            thread.join()
+
+        self.events.put(("job_done", {
+            "tab": tab,
+            "in_place": in_place,
+            "canceled": cancel.is_set(),
+            "total": total,
+            "completed": stats["completed"],
+            "success": stats["success"],
+            "skipped": stats["skipped"],
+            "updates": updates,
+            "failures": failures,
+        }))
+
+    def _pdf_worker(
+        self,
+        plan: list[PlanItem],
+        target: Path,
+        uniform: bool,
+        cancel: threading.Event,
+    ) -> None:
         try:
-            workers = [
-                threading.Thread(
-                    target=worker,
-                    name=f"imgtoolbox-process-{number}",
-                    daemon=True,
-                )
-                for number in range(min(PROCESS_WORKERS, max(1, total)))
-            ]
-            for thread in workers:
-                thread.start()
-            for thread in workers:
-                thread.join()
-
-            produced_paths = [
-                path for path in produced if path is not None]
-            canceled = cancel.is_set()
-            pdf_path: str | None = None
-            pdf_error: str | None = None
-            if (settings.pdf_enabled and settings.pdf_path is not None
-                    and produced_paths and not canceled):
-                self.events.put(("status", "正在生成 PDF…"))
-                try:
-                    build_pdf(produced_paths, settings.pdf_path)
-                    pdf_path = str(settings.pdf_path)
-                except (ImageToolboxError, OSError, ValueError) as exc:
-                    pdf_error = str(exc)
-
+            pages = build_pdf(
+                [item.photo.path for item in plan],
+                target,
+                uniform_width=uniform,
+                progress=lambda done, total: self.events.put((
+                    "job_progress", done, total, f"正在写入 PDF {done}/{total}",
+                )),
+                should_stop=cancel.is_set,
+            )
+        except JobCancelled:
             self.events.put(("job_done", {
-                "total": total,
-                "done": len(produced_paths),
-                "failures": failures,
-                "canceled": canceled,
-                "pdf_path": pdf_path,
-                "pdf_error": pdf_error,
+                "tab": "pdf", "canceled": True, "pages": 0,
             }))
         except Exception as exc:                            # noqa: BLE001
-            done = sum(path is not None for path in produced)
             self.events.put(("job_done", {
-                "total": total,
-                "done": done,
-                "failures": failures + [{
-                    "path": "<任务>", "error": str(exc)}],
-                "canceled": cancel.is_set(),
-                "pdf_path": None,
-                "pdf_error": None,
+                "tab": "pdf", "canceled": False, "pages": 0,
+                "fatal": str(exc),
+            }))
+        else:
+            self.events.put(("job_done", {
+                "tab": "pdf", "canceled": False, "pages": pages,
+                "pdf_path": str(target),
             }))
 
     def _on_job_done(self, summary: dict) -> None:
         self.cancel_event = None
         self._set_busy(False)
 
-        total = summary["total"]
-        done = summary["done"]
-        failures = summary["failures"]
-        canceled = summary["canceled"]
-        pdf_path = summary["pdf_path"]
-        pdf_error = summary["pdf_error"]
+        tab = summary.get("tab", "")
+        canceled = bool(summary.get("canceled"))
+        failures: list[dict[str, str]] = list(
+            summary.get("failures", []))
 
-        self.progress.configure(value=done if canceled else total)
-        if canceled:
-            text = f"已取消：完成 {done}/{total} 张"
+        updates = summary.get("updates") or []
+        if summary.get("in_place") and updates:
+            self._apply_path_updates(updates)
+
+        if summary.get("fatal"):
+            failures.append({"path": "<任务>", "error": summary["fatal"]})
+
+        if tab == "pdf":
+            if summary.get("fatal"):
+                self.status_var.set("PDF 生成失败")
+                messagebox.showerror("PDF 生成失败", str(summary["fatal"]))
+                failures.clear()
+            elif canceled:
+                self.status_var.set("已取消，PDF 未生成")
+            else:
+                self.status_var.set(
+                    f"已生成 PDF：{summary['pdf_path']}"
+                    f"（{summary['pages']} 页）")
         else:
-            text = f"完成：{done}/{total} 张"
-        if failures:
-            text += f"，失败 {len(failures)} 张"
-        if pdf_path:
-            text += f"，PDF：{pdf_path}"
-        elif pdf_error:
-            text += "，PDF 生成失败"
-        self.status_var.set(text)
+            results = summary.get("results") or []
+            total = int(summary.get("total", len(self.plan or [])))
+            if results:
+                ok_count = sum(1 for result in results if result.ok)
+                skipped = sum(
+                    1 for result in results if result.skipped)
+                failed = [
+                    {"path": str(result.item.photo.path),
+                     "error": result.error}
+                    for result in results if not result.ok
+                ]
+                failures.extend(failed)
+                done = ok_count - skipped
+            else:
+                done = int(summary.get(
+                    "success", summary.get("completed", 0)))
+                skipped = int(summary.get("skipped", 0))
+
+            if canceled:
+                text = f"已取消：完成 {done}/{total}"
+            else:
+                text = f"完成：{done} 个"
+            if skipped:
+                text += f"，跳过 {skipped} 个"
+            if failures:
+                text += f"，失败 {len(failures)} 个"
+            if summary.get("in_place") and not canceled:
+                text += (
+                    "（已原位重命名）" if tab == "rename"
+                    else "（已原位复写）")
+            self.status_var.set(text)
+
+        self.plan = None
+        self._apply_sort()
+        self._refresh_all()
 
         if failures:
             lines = [
@@ -943,10 +2038,34 @@ class App:
             ]
             if len(failures) > 8:
                 lines.append(f"……另有 {len(failures) - 8} 个")
-            messagebox.showwarning(
-                "部分文件失败", "\n".join(lines))
-        if pdf_error:
-            messagebox.showerror("PDF 生成失败", pdf_error)
+            messagebox.showwarning("部分文件失败", "\n".join(lines))
+
+    def _apply_path_updates(self, updates: list[tuple[str, str]]) -> None:
+        """原位操作完成后，把文件池里的路径与尺寸更新为新文件。"""
+        mapping = {
+            path_key(old): Path(new) for old, new in updates
+        }
+        if not mapping:
+            return
+        new_selected: set[str] = set()
+        for index, photo in enumerate(self.photos):
+            key = path_key(photo.path)
+            new_path = mapping.get(key)
+            was_selected = key in self.selected
+            if new_path is not None:
+                try:
+                    photo = read_photo(new_path)
+                except (OSError, ValueError):
+                    photo = Photo(
+                        path=new_path, width=0, height=0,
+                        taken=photo.taken, modified=photo.modified)
+                key = path_key(new_path)
+            self.photos[index] = photo
+            if was_selected:
+                new_selected.add(key)
+        self.selected = new_selected
+
+    # ------------------------------------------------------------ 忙碌/取消
 
     def cancel(self) -> None:
         if self.cancel_event is not None and self.busy:
@@ -956,100 +2075,48 @@ class App:
 
     def _set_busy(self, busy: bool) -> None:
         self.busy = busy
-        state = "disabled" if busy else "normal"
         for widget in self._busy_widgets:
+            try:
+                widget.configure(
+                    state="disabled" if busy else "normal")
+            except tk.TclError:
+                pass
+        self._set_children_state(
+            self.notebook, "disabled" if busy else "!disabled")
+        self.cancel_button.configure(
+            state="normal" if busy else "disabled")
+        if not busy:
+            for widget in self._busy_widgets:
+                try:
+                    widget.configure(state="normal")
+                except tk.TclError:
+                    pass
+            self._update_dynamic_states()
+
+    def _set_children_state(self, widget: tk.Widget, state: str) -> None:
+        try:
             widget.configure(state=state)
-        self.cancel_button.configure(state="normal" if busy else "disabled")
+        except tk.TclError:
+            pass
+        for child in widget.winfo_children():
+            self._set_children_state(child, state)
 
     def _reset_progress(self) -> None:
         self.progress.configure(maximum=1, value=0)
 
-    # ------------------------------------------------------------ 参数
+    # ------------------------------------------------------------ 联动
 
-    def _read_settings(self) -> RunSettings | None:
-        problems: list[str] = []
-
-        template = self.template_var.get().strip()
-        problems.extend(validate_template(template))
-
-        try:
-            start_index = int(self.start_var.get().strip())
-        except ValueError:
-            problems.append("起始序号必须是整数")
-            start_index = 1
-        if not 0 <= start_index <= 999_999:
-            problems.append("起始序号必须在 0–999999 之间")
-
-        sort_mode = SORT_CHOICES.get(self.sort_var.get(), "name")
-        resize_mode = RESIZE_CHOICES.get(self.resize_mode_var.get(), "none")
-        spec = ResizeSpec(resize_mode, self.resize_value_var.get().strip())
-        resize_problem = validate_resize_spec(spec)
-        if resize_problem:
-            problems.append(resize_problem)
-
-        raw_out = self.out_dir_var.get().strip()
-        out_dir: Path | None = None
-        if raw_out:
-            out_dir = Path(raw_out).expanduser()
-            if out_dir.exists() and not out_dir.is_dir():
-                problems.append("输出路径是一个文件，不是文件夹")
-
-        out_format = FORMAT_CHOICES.get(self.format_var.get(), "keep")
-        quality = max(
-            QUALITY_MIN,
-            min(QUALITY_MAX, int(round(self.quality_var.get()))),
-        )
-        overwrite = self.overwrite_var.get()
-
-        pdf_enabled = self.pdf_enabled_var.get()
-        pdf_path: Path | None = None
-        if pdf_enabled:
-            raw_pdf = self.pdf_path_var.get().strip()
-            if raw_pdf:
-                pdf_path = Path(raw_pdf).expanduser()
-                if pdf_path.suffix.lower() != ".pdf":
-                    pdf_path = Path(str(pdf_path) + ".pdf")
-                if pdf_path.exists() and pdf_path.is_dir():
-                    problems.append("PDF 路径是一个文件夹")
-            elif out_dir is not None:
-                pdf_path = out_dir / "album.pdf"
-            # out_dir 也为空时，等执行阶段算出输出位置后再定 PDF 路径
-
-        if problems:
-            messagebox.showerror("参数有误", "\n".join(problems))
-            return None
-
-        return RunSettings(
-            template=template,
-            start_index=start_index,
-            sort_mode=sort_mode,
-            spec=spec,
-            out_dir=out_dir,
-            out_format=out_format,
-            quality=quality,
-            overwrite=overwrite,
-            pdf_enabled=pdf_enabled,
-            pdf_path=pdf_path,
-        )
-
-    # ------------------------------------------------------------ 设置联动
-
-    def _on_quality_changed(self, *_args: object) -> None:
-        self.quality_value_var.set(str(int(round(self.quality_var.get()))))
-
-    def _update_resize_hint(self, *_args: object) -> None:
-        mode = RESIZE_CHOICES.get(self.resize_mode_var.get(), "none")
-        hints = {
-            "none": "不改变尺寸",
-            "width": "目标宽度",
-            "percent": "缩放百分比",
-        }
-        self.resize_hint_var.set(hints.get(mode, ""))
+    def _set_resize_preset(self, mode: str, value: str) -> None:
+        label = next(
+            (name for name, key in RESIZE_CHOICES.items() if key == mode),
+            "按宽度")
+        self.resize_mode_var.set(label)
+        self.resize_value_var.set(value)
 
     # ------------------------------------------------------------ 对话框
 
     def browse_output(self) -> None:
-        folder = filedialog.askdirectory(title="输出文件夹")
+        folder = filedialog.askdirectory(title="另存到文件夹")
         if folder:
             self.out_dir_var.set(folder)
 
@@ -1059,7 +2126,6 @@ class App:
             filetypes=[("PDF", "*.pdf")])
         if path:
             self.pdf_path_var.set(path)
-            self.pdf_enabled_var.set(True)
 
     def _on_close(self) -> None:
         if self.busy:
@@ -1076,6 +2142,11 @@ class App:
         if self._poll_id is not None:
             try:
                 self.root.after_cancel(self._poll_id)
+            except tk.TclError:
+                pass
+        if self._refresh_job is not None:
+            try:
+                self.root.after_cancel(self._refresh_job)
             except tk.TclError:
                 pass
         self.root.destroy()

@@ -1,13 +1,11 @@
-"""GUI 冒烟测试：验证预览结果确实写进了列表（不启动 mainloop）。
+"""GUI 冒烟测试：验证四个分区、勾选、预览与执行确认（不启动 mainloop）。
 
 没有可用显示环境时自动跳过。
 """
 from __future__ import annotations
 
-import queue
 import shutil
 import sys
-import threading
 import unittest
 import uuid
 from pathlib import Path
@@ -28,15 +26,12 @@ else:
     TK_IMPORT_ERROR = None
 
 import imgtoolbox as gui  # noqa: E402
-from imgtoolbox_core import read_photo  # noqa: E402
+from imgtoolbox_core import path_key, read_photo  # noqa: E402
 
 
 def tearDownModule() -> None:
     base = ROOT / ".test-tmp"
-    try:
-        base.rmdir()
-    except OSError:
-        pass
+    shutil.rmtree(base, True)
 
 
 class GuiPreviewTests(unittest.TestCase):
@@ -63,121 +58,142 @@ class GuiPreviewTests(unittest.TestCase):
         except tk.TclError:
             pass
 
-    def _add_photos(self) -> None:
-        photos = []
-        for name, color in (("a.jpg", "red"), ("b.jpg", "blue")):
+    def _add_photos(self, *names: str) -> list[Path]:
+        paths = []
+        for name in names:
             path = self.tmp / name
-            Image.new("RGB", (120, 80), color).save(path)
-            photos.append(read_photo(path))
-        self.app.photos = photos
-        self.app.out_dir_var.set(str(self.tmp / "out"))
-        self.app.template_var.set("IMG_{n:000}{ext}")
+            Image.new("RGB", (120, 80), "red").save(path)
+            paths.append(path)
+        self.app.photos = [read_photo(path) for path in paths]
+        self.app.selected = {
+            path_key(photo.path) for photo in self.app.photos}
+        self.app._refresh_all()
+        return paths
 
-    def test_resize_modes_are_width_and_percent(self) -> None:
+    def test_four_tabs_exist(self) -> None:
+        self.assertEqual(len(self.app.notebook.tabs()), 4)
+        titles = [
+            self.app.notebook.tab(tab, "text")
+            for tab in self.app.notebook.tabs()
+        ]
         self.assertEqual(
-            tuple(gui.RESIZE_CHOICES), ("不缩放", "限制宽度", "按百分比"))
-        self.assertEqual(self.app.resize_mode_var.get(), "限制宽度")
+            titles, ["批量重命名", "改分辨率", "转格式", "导出 PDF"])
 
-    def test_preview_populates_rows(self) -> None:
-        self._add_photos()
-        self.app.preview()
+    def test_default_is_in_place(self) -> None:
+        self.assertTrue(self.app.in_place_var.get())
+        self.assertEqual(
+            tuple(gui.RESIZE_CHOICES.values()),
+            ("width", "height", "percent"))
+        self.assertEqual(
+            tuple(gui.FORMAT_CHOICES.values()), ("png", "jpeg", "webp"))
+
+    def test_rename_preview_populates_rows(self) -> None:
+        self._add_photos("a.jpg", "b.jpg")
+        self.app.replace_on_var.set(True)
+        self.app.find_var.set("a")
+        self.app.replace_with_var.set("x")
+        self.app._refresh_all()
 
         rows = self.app.tree.get_children()
         self.assertEqual(len(rows), 2)
         values = [self.app.tree.item(row)["values"] for row in rows]
-        self.assertEqual([value[2] for value in values],
-                         ["IMG_001.jpg", "IMG_002.jpg"])
         self.assertEqual([value[3] for value in values],
-                         ["可以执行", "可以执行"])
+                         ["x.jpg", "（不变）"])
+        self.assertEqual([value[4] for value in values],
+                         ["可以执行", "无需处理"])
 
-    def test_blank_output_uses_source_handled(self) -> None:
-        self._add_photos()
-        self.app.out_dir_var.set("")
-        self.app.preview()
+    def test_unselected_rows_are_excluded(self) -> None:
+        paths = self._add_photos("a.jpg", "b.jpg")
+        self.app._toggle_row(str(paths[0]))
+        self.assertEqual(len(self.app._selected_photos()), 1)
         self.assertIsNotNone(self.app.plan)
-        assert self.app.plan is not None
-        for item in self.app.plan:
-            self.assertEqual(item.target.parent.name, "handled")
-            self.assertEqual(item.target.parent.parent, self.tmp)
+        self.assertEqual(len(self.app.plan or []), 1)
 
-    def test_blank_pdf_path_resolves_beside_output(self) -> None:
-        self._add_photos()
-        self.app.out_dir_var.set("")
-        self.app.pdf_enabled_var.set(True)
-        self.app.pdf_path_var.set("")
+    def test_plan_targets_are_in_place(self) -> None:
+        self._add_photos("a.jpg")
+        self.app.replace_on_var.set(True)
+        self.app.find_var.set("a")
+        self.app.replace_with_var.set("x")
+        self.app._refresh_all()
+        item = (self.app.plan or [])[0]
+        self.assertEqual(item.target, self.tmp / "x.jpg")
 
-        captured = {}
+    def test_in_place_needs_confirmation(self) -> None:
+        self._add_photos("a.jpg")
+        self.app.replace_on_var.set(True)
+        self.app.find_var.set("a")
+        self.app.replace_with_var.set("x")
+        self.app._refresh_all()
 
-        def fake_start(plan, settings):
-            captured["plan"] = plan
-            captured["settings"] = settings
-
-        with mock.patch.object(
-            self.app, "_start_job", side_effect=fake_start
+        with (
+            mock.patch.object(
+                gui.messagebox, "askyesno", return_value=False) as ask,
+            mock.patch.object(self.app, "_start_job") as start,
         ):
             self.app.execute()
+        ask.assert_called_once()
+        start.assert_not_called()
 
-        settings = captured["settings"]
-        self.assertIsNotNone(settings.pdf_path)
-        self.assertEqual(settings.pdf_path.parent.name, "handled")
-        self.assertEqual(settings.pdf_path.parent.parent, self.tmp)
-        self.assertEqual(settings.pdf_path.name, "album.pdf")
+        with (
+            mock.patch.object(
+                gui.messagebox, "askyesno", return_value=True),
+            mock.patch.object(self.app, "_start_job") as start,
+        ):
+            self.app.execute()
+        start.assert_called_once()
 
-    def test_worker_processes_in_pool_and_keeps_pdf_order(self) -> None:
-        self._add_photos()
-        self.app.pdf_enabled_var.set(True)
-        self.app.pdf_path_var.set(str(self.tmp / "album.pdf"))
-        self.app.resize_mode_var.set("不缩放")
-        self.app.format_var.set("保持原格式")
+    def test_pdf_default_path_and_page_preview(self) -> None:
+        self._add_photos("a.jpg")
+        self.app.notebook.select(3)
+        self.app._refresh_all()
+        self.assertIsNotNone(self.app.pdf_target)
+        assert self.app.pdf_target is not None
+        self.assertIn("合并", self.app.pdf_target.name)
+        self.assertEqual((self.app.plan or [])[0].page_index, 1)
 
-        settings = self.app._read_settings()
-        self.assertIsNotNone(settings)
-        assert settings is not None
-        plan = gui.plan_outputs(
-            self.app.photos, settings.template, settings.start_index,
-            settings.sort_mode, settings.out_dir, settings.out_format,
-            settings.overwrite)
+    def test_manual_sort_move(self) -> None:
+        paths = self._add_photos("a.jpg", "b.jpg")
+        self.app.sort_var.set("手动排序")
+        self.app._on_sort_changed()
+        self.assertEqual([photo.path.name for photo in self.app.photos],
+                         ["a.jpg", "b.jpg"])
 
-        captured: list[Path] = []
+        self.app.tree.selection_set(str(paths[1]))
+        self.app.tree.focus(str(paths[1]))
+        self.app._move_current(-1)
+        self.assertEqual([photo.path.name for photo in self.app.photos],
+                         ["b.jpg", "a.jpg"])
 
-        def fake_build_pdf(paths, pdf_path, margin=18.0):
-            captured.extend(paths)
-            Path(pdf_path).write_bytes(b"%PDF-fake")
+        self.app._reset_order()
+        self.assertEqual([photo.path.name for photo in self.app.photos],
+                         ["a.jpg", "b.jpg"])
 
-        with mock.patch.object(gui, "build_pdf", side_effect=fake_build_pdf):
-            self.app._run_worker(plan, settings, threading.Event())
-
-        events = []
-        while True:
-            try:
-                events.append(self.app.events.get_nowait())
-            except queue.Empty:
-                break
-        summaries = [event[1] for event in events if event[0] == "job_done"]
-        self.assertEqual(len(summaries), 1)
-        summary = summaries[0]
-        self.assertEqual(summary["done"], 2)
-        self.assertEqual(summary["failures"], [])
-        self.assertEqual(captured, [item.target for item in plan])
-        for item in plan:
-            self.assertTrue(item.target.exists())
+    def test_clear_keeps_settings(self) -> None:
+        self._add_photos("a.jpg")
+        self.app.prefix_var.set("keep_")
+        with mock.patch.object(
+                gui.messagebox, "askyesno", return_value=True):
+            self.app.clear()
+        self.assertEqual(self.app.photos, [])
+        self.assertEqual(self.app.prefix_var.get(), "keep_")
 
     def test_remove_selected_keeps_file_on_disk(self) -> None:
-        self._add_photos()
-        self.app._refresh_rows()
-        first = self.app.photos[0].path
-        self.app.tree.selection_set(str(first))
+        paths = self._add_photos("a.jpg")
+        self.app.tree.selection_set(str(paths[0]))
         self.app.remove_selected()
-        self.assertEqual(len(self.app.photos), 1)
-        self.assertTrue(first.exists())
+        self.assertEqual(len(self.app.photos), 0)
+        self.assertTrue(paths[0].exists())
 
-    def test_invalid_template_shows_error(self) -> None:
-        self._add_photos()
+    def test_invalid_rule_shows_error(self) -> None:
+        self._add_photos("a.jpg")
         with mock.patch.object(gui.messagebox, "showerror") as showerror:
-            self.app.template_var.set("{foo}")
+            self.app.replace_on_var.set(True)
+            self.app.regex_var.set(True)
+            self.app.find_var.set("(")
+            self.app._refresh_all()
             self.app.preview()
         self.assertTrue(showerror.called)
-        self.assertIsNone(self.app.plan)
+        self.assertEqual(self.app.plan, [])
 
 
 class HighDpiTests(unittest.TestCase):
@@ -202,8 +218,8 @@ class HighDpiTests(unittest.TestCase):
             with mock.patch.object(gui, "detect_dpi", return_value=144.0):
                 app = gui.App(root)
             self.assertAlmostEqual(app.ui_scale, 1.5)
-            # 设计宽 300 的列在高 DPI 下应变为 450
-            self.assertEqual(int(app.tree.column("file", "width")), 450)
+            # 设计宽 290 的列在高 DPI 下应变为 435
+            self.assertEqual(int(app.tree.column("file", "width")), 435)
         finally:
             if app is not None:
                 try:
