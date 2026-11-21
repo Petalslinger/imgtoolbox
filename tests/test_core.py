@@ -156,6 +156,68 @@ class RenameRuleTests(TempDirTestCase):
             number_on=True, step_by=0))
         self.assertTrue(any("步长" in error for error in errors))
 
+    def test_custom_one_line_is_unified_base(self) -> None:
+        photo = self.photos("old.jpg")[0]
+        rule = core.RenameRule(
+            custom_on=True, custom_names=("封面",),
+            number_on=True, start_at=1, pad_to=2, number_pos="suffix")
+        self.assertEqual(
+            core.custom_name_for(photo, 0, 3, rule), "封面_01.jpg")
+        self.assertEqual(
+            core.custom_name_for(photo, 2, 3, rule), "封面_03.jpg")
+
+    def test_custom_mode_ignores_replace_and_regex(self) -> None:
+        # ① 查找替换在自定义模式下不参与，非法正则也不应阻止改名
+        photo = self.photos("old.jpg")[0]
+        rule = core.RenameRule(
+            custom_on=True, custom_names=("新名",),
+            replace_on=True, use_regex=True, find="(",
+            replace_with="ignored")
+        self.assertEqual(core.validate_rename_rule(rule), [])
+        self.assertEqual(
+            core.custom_name_for(photo, 0, 1, rule), "新名.jpg")
+
+    def test_split_custom_name(self) -> None:
+        self.assertEqual(
+            core.split_custom_name("封面.png", ".jpg"), ("封面", ".png"))
+        self.assertEqual(
+            core.split_custom_name("封面", ".jpg"), ("封面", ".jpg"))
+        self.assertEqual(
+            core.split_custom_name("v1.2", ".webp"), ("v1.2", ".webp"))
+        self.assertEqual(
+            core.split_custom_name("照片.JPEG", ".jpg"), ("照片", ".JPEG"))
+
+    def test_validate_custom_names(self) -> None:
+        errors = core.validate_rename_rule(
+            core.RenameRule(custom_on=True))
+        self.assertTrue(any("没有填写" in error for error in errors))
+        errors = core.validate_rename_rule(core.RenameRule(
+            custom_on=True, custom_names=("  ",)))
+        self.assertTrue(any("空格" in error for error in errors))
+
+    def test_pad_page_number(self) -> None:
+        self.assertEqual(
+            core.pad_page_number("12345_p1"), "12345_p001")
+        self.assertEqual(
+            core.pad_page_number("12345_p10"), "12345_p010")
+        self.assertEqual(
+            core.pad_page_number("12345_p001"), "12345_p001")
+        self.assertEqual(
+            core.pad_page_number("12345_p100"), "12345_p100")
+        self.assertEqual(core.pad_page_number("IMG_1"), "IMG_001")
+        self.assertEqual(core.pad_page_number("p0"), "p000")
+        # 不把版本号或普通单词末尾的数字误当页码
+        self.assertEqual(core.pad_page_number("v1.2"), "v1.2")
+        self.assertEqual(core.pad_page_number("photo1"), "photo1")
+        self.assertEqual(core.pad_page_number("123"), "123")
+
+    def test_validate_page_pad_ignores_other_rules(self) -> None:
+        rule = core.RenameRule(
+            page_pad_on=True,
+            replace_on=True, use_regex=True, find="(",
+            number_on=True, step_by=0)
+        self.assertEqual(core.validate_rename_rule(rule), [])
+
     def test_natural_and_lex_sort(self) -> None:
         photos = [photo_at("10.jpg"), photo_at("2.jpg"), photo_at("a.jpg")]
         names = [photo.path.name for photo in
@@ -177,6 +239,70 @@ class RenamePlanTests(TempDirTestCase):
             [item.target for item in plan],
             [self.tmp / "x_a.jpg", self.tmp / "x_b.jpg"])
         self.assertTrue(all(item.actionable for item in plan))
+
+    def test_custom_names_are_positional_and_literal(self) -> None:
+        photos = self.photos("a.jpg", "b.png")
+        rule = core.RenameRule(
+            custom_on=True, custom_names=("x[1]", "y+2"))
+        plan = core.plan_rename(photos, rule)
+        self.assertEqual(
+            [item.new_name for item in plan], ["x[1].jpg", "y+2.png"])
+
+    def test_custom_full_name_can_change_suffix(self) -> None:
+        photos = self.photos("a.jpg")
+        rule = core.RenameRule(custom_on=True, custom_names=("封面.png",))
+        plan = core.plan_rename(photos, rule)
+        self.assertEqual(plan[0].new_name, "封面.png")
+        self.assertEqual(plan[0].target, self.tmp / "封面.png")
+
+    def test_custom_one_line_without_numbering_conflicts(self) -> None:
+        photos = self.photos("a.jpg", "b.jpg")
+        rule = core.RenameRule(custom_on=True, custom_names=("封面",))
+        plan = core.plan_rename(photos, rule)
+        self.assertEqual(
+            {item.status for item in plan}, {core.STATUS_CONFLICT})
+
+    def test_custom_one_line_with_numbering(self) -> None:
+        photos = self.photos("a.jpg", "b.jpg")
+        rule = core.RenameRule(
+            custom_on=True, custom_names=("封面",),
+            number_on=True, start_at=1, pad_to=3)
+        plan = core.plan_rename(photos, rule)
+        self.assertEqual(
+            [item.new_name for item in plan],
+            ["封面_001.jpg", "封面_002.jpg"])
+        self.assertTrue(all(item.actionable for item in plan))
+
+    def test_custom_missing_names_are_invalid(self) -> None:
+        photos = self.photos("a.jpg", "b.jpg", "c.jpg")
+        rule = core.RenameRule(custom_on=True, custom_names=("x", "y"))
+        plan = core.plan_rename(photos, rule)
+        self.assertEqual(
+            [item.status for item in plan],
+            [core.STATUS_OK, core.STATUS_OK, core.STATUS_INVALID])
+        self.assertIn("不够用", plan[2].message)
+
+    def test_page_pad_preserves_original_numbers(self) -> None:
+        photos = self.photos(
+            "12345_p1.jpg", "12345_p2.jpg", "12345_p10.jpg",
+            "12345_p100.jpg", "cover.jpg")
+        plan = core.plan_rename(
+            photos, core.RenameRule(page_pad_on=True))
+        self.assertEqual(
+            [item.new_name for item in plan],
+            ["12345_p001.jpg", "12345_p002.jpg", "12345_p010.jpg",
+             "12345_p100.jpg", "cover.jpg"])
+        self.assertEqual(
+            [item.status for item in plan],
+            [core.STATUS_OK, core.STATUS_OK, core.STATUS_OK,
+             core.STATUS_SKIP, core.STATUS_SKIP])
+
+    def test_page_pad_wins_over_custom_names(self) -> None:
+        photos = self.photos("12345_p1.jpg")
+        rule = core.RenameRule(
+            page_pad_on=True, custom_on=True, custom_names=("x",))
+        plan = core.plan_rename(photos, rule)
+        self.assertEqual(plan[0].new_name, "12345_p001.jpg")
 
     def test_plan_skips_unchanged(self) -> None:
         photos = self.photos("a.jpg")
@@ -561,6 +687,51 @@ class PdfTests(TempDirTestCase):
         self.assertTrue(data.startswith(b"%PDF"))
         self.assertEqual(
             len(re.findall(rb"/Type\s*/Page[^s]", data)), 2)
+
+    def test_jpeg_is_embedded_as_binary_dct(self) -> None:
+        # JPEG 原样嵌入，不能再用 ASCII85 多包一层（体积会多约 25%）
+        jpg = write_image(self.tmp / "a.jpg", (300, 200))
+        pdf = self.tmp / "album.pdf"
+        core.build_pdf([jpg], pdf)
+        data = pdf.read_bytes()
+        self.assertIn(b"DCTDecode", data)
+        self.assertNotIn(b"ASCII85Decode", data)
+
+    def test_png_and_webp_are_converted_to_jpeg(self) -> None:
+        source = self.tmp / "alpha.png"
+        image = Image.new("RGBA", (120, 80), (255, 0, 0, 0))
+        for x in range(30, 90):
+            for y in range(20, 60):
+                image.putpixel((x, y), (0, 0, 255, 255))
+        image.save(source)
+        webp = self.tmp / "a.webp"
+        Image.new("RGB", (60, 40), "green").save(webp)
+
+        pdf = self.tmp / "album.pdf"
+        pages = core.build_pdf(
+            [source, webp], pdf, jpeg_quality=85)
+        self.assertEqual(pages, 2)
+        data = pdf.read_bytes()
+        self.assertIn(b"DCTDecode", data)
+        # 透明区域已经垫白底，不再需要 SMask
+        self.assertNotIn(b"/SMask", data)
+
+    def test_png_stays_lossless_without_jpeg_conversion(self) -> None:
+        png = write_image(self.tmp / "a.png", (80, 60), "blue")
+        pdf = self.tmp / "album.pdf"
+        core.build_pdf([png], pdf)
+        data = pdf.read_bytes()
+        self.assertNotIn(b"DCTDecode", data)
+
+    def test_jpeg_source_is_not_reencoded(self) -> None:
+        from unittest import mock
+        jpg = write_image(self.tmp / "a.jpg", (300, 200))
+        pdf = self.tmp / "album.pdf"
+        with mock.patch.object(
+                core, "_jpeg_image_for_pdf") as convert:
+            core.build_pdf([jpg], pdf, jpeg_quality=85)
+        convert.assert_not_called()
+        self.assertIn(b"DCTDecode", pdf.read_bytes())
 
     def test_uniform_width(self) -> None:
         images = [

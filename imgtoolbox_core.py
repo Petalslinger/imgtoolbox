@@ -28,11 +28,18 @@ import stat
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
+from io import BytesIO
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
 
 from PIL import Image, ImageOps
+from reportlab import rl_config
+from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas as pdf_canvas
+
+# PDF 里的图片流默认会被 reportlab 再做一层 ASCII85 编码，体积凭空多约 25%。
+# 改成二进制流后内容不变，所有 PDF 阅读器都能打开，JPEG 基本等于原图大小。
+rl_config.useA85 = 0
 
 # ---------------------------------------------------------------- 常量
 
@@ -385,7 +392,18 @@ def _sanitize_component(text: str) -> str:
 
 @dataclass(frozen=True)
 class RenameRule:
-    """与网页版一致的三条规则，按 ①→②→③ 顺序叠加。"""
+    """重命名规则，按 ①→②→③ 顺序叠加。
+
+    ④ 自定义重命名是另一条入口：``custom_on`` 为真时，不再对原文件名
+    做 ① 查找替换（也就没有正则匹配），而是直接用 ``custom_names``：
+
+    - 只有 1 个名字：所有图片统一使用它作为新主名；
+    - 有多个名字：按图片顺序逐行对应；
+    - ② 加前缀与 ③ 重新编号仍会叠加在自定义名字上。
+
+    名字里带 ``.jpg`` / ``.png`` 等图片后缀时视为完整文件名（连后缀
+    一起替换）；不带后缀则沿用每张图自己的后缀。
+    """
 
     replace_on: bool = False
     find: str = ""
@@ -404,6 +422,13 @@ class RenameRule:
     number_pos: str = "suffix"     # suffix / prefix
     number_sep: str = "_"
 
+    custom_on: bool = False
+    custom_names: tuple[str, ...] = ()
+
+    # 页码补零：保留原页码，只把末尾 1–2 位数字补到 3 位
+    # （12345_p1 → 12345_p001）；与自定义名称互斥，优先级更高。
+    page_pad_on: bool = False
+
 
 def _replace_literal_insensitive(name: str, find: str, repl: str) -> str:
     """不区分大小写的字面量替换；替换串按字面处理，\1 不会被解释。"""
@@ -413,33 +438,13 @@ def _replace_literal_insensitive(name: str, find: str, repl: str) -> str:
                   flags=re.IGNORECASE)
 
 
-def apply_rename_rules(
-    base: str,
+def _decorate_rename_base(
+    name: str,
     index: int,
     total: int,
     rule: RenameRule,
 ) -> str:
-    """把一个主名按规则变换；索引从 0 开始，顺序即文件池顺序。"""
-    name = base
-
-    if rule.replace_on and rule.find:
-        if rule.use_regex:
-            try:
-                name = re.sub(
-                    rule.find,
-                    rule.replace_with,
-                    name,
-                    flags=0 if rule.case_sensitive else re.IGNORECASE,
-                )
-            except re.error:
-                # 规则校验已拦截非法正则；这里再兜底一次，保持原名
-                pass
-        elif rule.case_sensitive:
-            name = name.replace(rule.find, rule.replace_with)
-        else:
-            name = _replace_literal_insensitive(
-                name, rule.find, rule.replace_with)
-
+    """在已有主名上叠加 ② 前缀与 ③ 编号。"""
     if rule.prefix_on and rule.prefix:
         name = rule.prefix + name
 
@@ -461,11 +466,108 @@ def apply_rename_rules(
     return name
 
 
+def apply_rename_rules(
+    base: str,
+    index: int,
+    total: int,
+    rule: RenameRule,
+) -> str:
+    """把一个主名按 ①→②→③ 变换；索引从 0 开始，顺序即文件池顺序。
+
+    自定义重命名不走这里，见 :func:`custom_name_for`。
+    """
+    name = base
+
+    if rule.replace_on and rule.find:
+        if rule.use_regex:
+            try:
+                name = re.sub(
+                    rule.find,
+                    rule.replace_with,
+                    name,
+                    flags=0 if rule.case_sensitive else re.IGNORECASE,
+                )
+            except re.error:
+                # 规则校验已拦截非法正则；这里再兜底一次，保持原名
+                pass
+        elif rule.case_sensitive:
+            name = name.replace(rule.find, rule.replace_with)
+        else:
+            name = _replace_literal_insensitive(
+                name, rule.find, rule.replace_with)
+
+    return _decorate_rename_base(name, index, total, rule)
+
+
+def split_custom_name(value: str, fallback_suffix: str) -> tuple[str, str]:
+    """拆出用户自定义名称的 (主名, 后缀)。
+
+    带图片后缀时视为完整文件名，后缀按用户写的原样保留；否则主名
+    原样返回，后缀沿用源文件的 ``fallback_suffix``。
+    """
+    text = value.strip()
+    lowered = text.lower()
+    for suffix in sorted(IMAGE_EXTENSIONS, key=len, reverse=True):
+        if lowered.endswith(suffix):
+            return text[: -len(suffix)], text[-len(suffix):]
+    return text, fallback_suffix
+
+
+def split_trailing_digits(text: str) -> tuple[str, str]:
+    """把主名拆成 (末尾数字之前的部分, 末尾连续数字)。
+
+    只认 ASCII 0–9；没有末尾数字时后半段为空字符串。
+    """
+    index = len(text)
+    while index > 0 and text[index - 1] in "0123456789":
+        index -= 1
+    return text[:index], text[index:]
+
+
+def pad_page_number(stem: str, width: int = 3) -> str:
+    """把末尾 1–2 位页码补到 ``width`` 位；其余情况原样返回。
+
+    只在页码紧跟在 ``_``、``-``、``p``、``P`` 或空格之后时处理，
+    避免把 ``v1.2`` 这类版本号误当成页码。不依赖正则表达式。
+    """
+    prefix, digits = split_trailing_digits(stem)
+    if not prefix or not digits or len(digits) > 2:
+        return stem
+    if prefix[-1] not in "_-pP ":
+        return stem
+    return prefix + digits.zfill(max(len(digits), width))
+
+
+def custom_name_for(
+    photo: Photo,
+    index: int,
+    total: int,
+    rule: RenameRule,
+) -> str | None:
+    """返回自定义重命名后的完整文件名；名字不够用时返回 None。"""
+    names = rule.custom_names
+    if not names:
+        return None
+    if len(names) == 1:
+        entry = names[0]
+    elif index < len(names):
+        entry = names[index]
+    else:
+        return None
+    base, suffix = split_custom_name(entry, photo.path.suffix)
+    return _decorate_rename_base(base, index, total, rule) + suffix
+
+
 def validate_rename_rule(rule: RenameRule) -> list[str]:
     """返回规则问题列表；空列表表示可以执行。"""
+    if rule.page_pad_on:
+        # 页码补零不参与 ①–④ 的任何参数，旧参数有误也不应阻止执行
+        return []
+
     errors: list[str] = []
 
-    if rule.replace_on and rule.use_regex and rule.find:
+    if (not rule.custom_on and rule.replace_on
+            and rule.use_regex and rule.find):
         flags = 0 if rule.case_sensitive else re.IGNORECASE
         try:
             re.compile(rule.find, flags)
@@ -481,6 +583,12 @@ def validate_rename_rule(rule: RenameRule) -> list[str]:
             errors.append("编号步长必须在 1–9999 之间")
         if not 1 <= int(rule.pad_to) <= 12:
             errors.append("补零位数必须在 1–12 之间")
+
+    if rule.custom_on:
+        if not rule.custom_names:
+            errors.append("已启用自定义重命名，但没有填写名称")
+        elif any(not name.strip(" .") for name in rule.custom_names):
+            errors.append("自定义名称不能是空行或只由空格、句点组成")
 
     if rule.replace_on and rule.find and not rule.replace_with:
         # 允许“删除”，不视为错误
@@ -532,8 +640,20 @@ def plan_rename(
     items: list[PlanItem] = []
 
     for index, photo in enumerate(photos):
-        new_base = _rename_base(photo, index, total, rule)
-        new_name = new_base + photo.path.suffix
+        missing_custom = False
+        if rule.page_pad_on:
+            new_name = pad_page_number(photo.path.stem) + photo.path.suffix
+        elif rule.custom_on:
+            built = custom_name_for(photo, index, total, rule)
+            if built is None:
+                new_name = ""
+                missing_custom = True
+            else:
+                new_name = built
+        else:
+            new_name = (
+                _rename_base(photo, index, total, rule)
+                + photo.path.suffix)
         target = _target_dir(photo, in_place, base_dir) / new_name
         item = PlanItem(
             photo=photo,
@@ -542,10 +662,13 @@ def plan_rename(
             changed=(new_name != photo.path.name),
         )
 
-        if photo.width <= 0 or photo.height <= 0:
+        if missing_custom:
+            item.status = STATUS_INVALID
+            item.message = "自定义名称不够用：只写 1 行可套用到全部图片"
+        elif photo.width <= 0 or photo.height <= 0:
             item.status = STATUS_UNREADABLE
             item.message = "图片无法读取或已损坏"
-        elif not new_base.strip(" ."):
+        elif not Path(new_name).stem.strip(" ."):
             item.status = STATUS_INVALID
             item.message = "规则没有生成有效的文件名"
         else:
@@ -1271,20 +1394,52 @@ def _restore_moved(moved: Sequence[tuple[int, PlanItem, Path]]) -> None:
 
 # ---------------------------------------------------------------- PDF 写出
 
+def _jpeg_image_for_pdf(
+    path: Path, quality: int) -> tuple[ImageReader, BytesIO, int, int]:
+    """把图片转成内存里的 JPEG，供 PDF 直接以 DCTDecode 嵌入。
+
+    统一应用 EXIF 方向；透明区域垫白底（PDF/JPEG 没有透明通道）。
+    返回的 BytesIO 必须在 PDF 保存完成后再关闭。
+    """
+    with Image.open(path) as image:
+        prepared = ImageOps.exif_transpose(image)
+        if prepared.mode in ("RGBA", "LA") or (
+                prepared.mode == "P" and "transparency" in prepared.info):
+            prepared = prepared.convert("RGBA")
+            background = Image.new("RGB", prepared.size, (255, 255, 255))
+            background.paste(prepared, mask=prepared.split()[-1])
+            prepared = background
+        elif prepared.mode != "RGB":
+            prepared = prepared.convert("RGB")
+
+        width, height = prepared.size
+        buffer = BytesIO()
+        prepared.save(
+            buffer, format="JPEG",
+            quality=max(1, min(100, int(quality))),
+            optimize=True)
+        buffer.seek(0)
+
+    return ImageReader(buffer), buffer, width, height
+
+
 def build_pdf(
     image_paths: Sequence[str | os.PathLike[str]],
     pdf_path: str | os.PathLike[str],
     uniform_width: bool = True,
     progress: Callable[[int, int], None] | None = None,
     should_stop: Callable[[], bool] | None = None,
+    jpeg_quality: int | None = None,
 ) -> int:
     """按顺序把图片合成 PDF，返回页数。
 
     - ``uniform_width`` 为 True 时所有页使用最宽一张的宽度，较窄的图片
       等比放大，页高随图片比例变化；
     - 为 False 时每页各自使用原图像素尺寸；
+    - ``jpeg_quality`` 不为 None 时，PNG / WebP 会先统一转成 JPEG 再嵌入
+      （体积通常比无损重编码小，但画质有损）；JPEG 本身原样嵌入；
     - 1 像素 = 1 PDF 点（72 dpi），不套 A4；
-    - 应用 EXIF 方向；透明 PNG 使用 ``mask="auto"``；
+    - 应用 EXIF 方向；透明 PNG 使用白底；
     - 先写临时文件，成功后再原子替换，失败不会留下半份 PDF。
     """
     paths = [Path(path) for path in image_paths]
@@ -1333,6 +1488,7 @@ def build_pdf(
         document = pdf_canvas.Canvas(
             str(temp), pagesize=(page_width, first_page_height))
         pages = 0
+        buffers: list[BytesIO] = []
         try:
             for path, width, height, orientation in entries:
                 if should_stop is not None and should_stop():
@@ -1346,21 +1502,43 @@ def build_pdf(
                     page_width = float(display_width)
                     scale = 1.0
                 page_height = display_height * scale
-                draw_width, draw_height = width * scale, height * scale
+
+                reader = None
+                convert_to_jpeg = (
+                    jpeg_quality is not None
+                    and path.suffix.lower() not in (".jpg", ".jpeg"))
+                if convert_to_jpeg:
+                    reader, buffer, _img_w, _img_h = _jpeg_image_for_pdf(
+                        path, jpeg_quality)
+                    buffers.append(buffer)
+                    draw_width = display_width * scale
+                    draw_height = display_height * scale
+                else:
+                    draw_width, draw_height = width * scale, height * scale
 
                 document.setPageSize((page_width, page_height))
                 document.saveState()
                 document.translate(page_width / 2.0, page_height / 2.0)
-                matrix = EXIF_ORIENTATION_MATRIX.get(orientation)
-                if matrix is not None and orientation != 1:
-                    document.transform(*matrix, 0.0, 0.0)
-                document.drawImage(
-                    str(path),
-                    -draw_width / 2.0,
-                    -draw_height / 2.0,
-                    draw_width,
-                    draw_height,
-                    mask="auto")
+                if reader is not None:
+                    # 已经在 JPEG 里应用过 EXIF 方向，不能再转一次
+                    document.drawImage(
+                        reader,
+                        -draw_width / 2.0,
+                        -draw_height / 2.0,
+                        draw_width,
+                        draw_height,
+                        mask=None)
+                else:
+                    matrix = EXIF_ORIENTATION_MATRIX.get(orientation)
+                    if matrix is not None and orientation != 1:
+                        document.transform(*matrix, 0.0, 0.0)
+                    document.drawImage(
+                        str(path),
+                        -draw_width / 2.0,
+                        -draw_height / 2.0,
+                        draw_width,
+                        draw_height,
+                        mask="auto")
                 document.restoreState()
                 document.showPage()
                 pages += 1
@@ -1376,6 +1554,9 @@ def build_pdf(
             except OSError:
                 pass
             raise
+        finally:
+            for buffer in buffers:
+                buffer.close()
 
         os.replace(temp, pdf_path)
     except OSError as exc:

@@ -151,6 +151,27 @@ class GuiPreviewTests(unittest.TestCase):
         self.assertIn("合并", self.app.pdf_target.name)
         self.assertEqual((self.app.plan or [])[0].page_index, 1)
 
+    def test_pdf_defaults_to_jpeg_conversion(self) -> None:
+        self._add_photos("a.png")
+        self.app.notebook.select(3)
+        self.app._refresh_all()
+        self.assertTrue(self.app.pdf_jpeg_var.get())
+        self.assertEqual(
+            self.app.pdf_quality_var.get(), gui.QUALITY_DEFAULT)
+        self.assertEqual(
+            self.app._read_pdf_jpeg_quality(), gui.QUALITY_DEFAULT)
+        self.assertIn(
+            "PNG/WebP 转 JPEG",
+            self.app.tab_summary_vars["pdf"].get())
+        self.assertEqual(
+            str(self.app.pdf_quality_spin.cget("state")), "normal")
+
+        self.app.pdf_jpeg_var.set(False)
+        self.assertIsNone(self.app._read_pdf_jpeg_quality())
+        self.app._update_dynamic_states()
+        self.assertEqual(
+            str(self.app.pdf_quality_spin.cget("state")), "disabled")
+
     def test_manual_sort_move(self) -> None:
         paths = self._add_photos("a.jpg", "b.jpg")
         self.app.sort_var.set("手动排序")
@@ -194,6 +215,136 @@ class GuiPreviewTests(unittest.TestCase):
             self.app.preview()
         self.assertTrue(showerror.called)
         self.assertEqual(self.app.plan, [])
+
+    def _set_custom_names(self, *names: str) -> None:
+        self.app.custom_names_text.delete("1.0", "end")
+        self.app.custom_names_text.insert("1.0", "\n".join(names))
+        self.app.custom_names_text.edit_modified(False)
+        self.app.custom_on_var.set(True)
+        self.app._refresh_all()
+
+    def test_custom_rename_preview_and_manual_reorder(self) -> None:
+        paths = self._add_photos("a.jpg", "b.jpg")
+        self._set_custom_names("one", "two")
+        rows = self.app.tree.get_children()
+        values = [self.app.tree.item(row)["values"] for row in rows]
+        self.assertEqual([value[3] for value in values],
+                         ["one.jpg", "two.jpg"])
+
+        # 排序之后允许手动调整：把 b 上移，名称按新顺序重新对应
+        self.app.tree.selection_set(str(paths[1]))
+        self.app.tree.focus(str(paths[1]))
+        self.app._move_current(-1)
+        values = [
+            self.app.tree.item(row)["values"]
+            for row in self.app.tree.get_children()
+        ]
+        self.assertEqual([value[1] for value in values],
+                         ["b.jpg", "a.jpg"])
+        self.assertEqual([value[3] for value in values],
+                         ["one.jpg", "two.jpg"])
+
+    def test_custom_sort_by_original_name_enables_manual_move(self) -> None:
+        self._add_photos("b.jpg", "a.jpg")
+        self.app._sort_by_original_name()
+        self.assertEqual(
+            [photo.path.name for photo in self.app.photos],
+            ["a.jpg", "b.jpg"])
+        self.assertEqual(self.app.sort_var.get(), "手动排序")
+        self.assertEqual(
+            str(self.app.move_up_button.cget("state")), "normal")
+
+    def test_custom_one_line_with_numbering(self) -> None:
+        self._add_photos("a.jpg", "b.jpg")
+        self._set_custom_names("封面")
+        self.app.number_on_var.set(True)
+        self.app._refresh_all()
+        rows = self.app.tree.get_children()
+        values = [self.app.tree.item(row)["values"] for row in rows]
+        self.assertEqual(
+            [value[3] for value in values],
+            ["封面_001.jpg", "封面_002.jpg"])
+
+    def test_custom_mode_disables_replace_and_ignores_bad_regex(self) -> None:
+        self._add_photos("a.jpg")
+        self.app.replace_on_var.set(True)
+        self.app.regex_var.set(True)
+        self.app.find_var.set("(")
+        self._set_custom_names("x")
+        self.assertEqual(self.app.plan_errors, [])
+        self.assertEqual(
+            str(self.app.rename_replace_widgets[0].cget("state")),
+            "disabled")
+
+    def test_custom_name_count_mismatch_blocks_execution(self) -> None:
+        self._add_photos("a.jpg", "b.jpg")
+        self._set_custom_names("one", "two", "three")
+        self.assertTrue(self.app.plan_errors)
+        self.assertEqual(self.app.plan, [])
+
+    def test_page_pad_preview_and_mode_state(self) -> None:
+        self._add_photos(
+            "12345_p1.jpg", "12345_p2.jpg", "cover.jpg")
+        self.app.page_pad_var.set(True)
+        self.app._refresh_all()
+        values = [
+            self.app.tree.item(row)["values"]
+            for row in self.app.tree.get_children()
+        ]
+        self.assertEqual(
+            [value[3] for value in values],
+            ["12345_p001.jpg", "12345_p002.jpg", "（不变）"])
+        self.assertEqual(
+            str(self.app.custom_check.cget("state")), "disabled")
+        self.assertEqual(
+            str(self.app.custom_names_text.cget("state")), "disabled")
+
+    def test_page_pad_and_custom_modes_are_exclusive(self) -> None:
+        self._add_photos("a.jpg")
+        self._set_custom_names("x")
+        self.app.page_pad_var.set(True)
+        self.app._on_page_pad_toggle()
+        self.assertFalse(self.app.custom_on_var.get())
+
+        self.app._apply_sequential_numbering()
+        self.assertFalse(self.app.page_pad_var.get())
+        self.assertTrue(self.app.custom_on_var.get())
+
+    def test_sequential_numbering_preset(self) -> None:
+        self._add_photos(
+            "12345_p10.jpg", "12345_p1.jpg", "12345_p2.jpg")
+        self.app._apply_sequential_numbering()
+
+        self.assertEqual(
+            [photo.path.name for photo in self.app.photos],
+            ["12345_p1.jpg", "12345_p2.jpg", "12345_p10.jpg"])
+        self.assertEqual(
+            self.app.custom_names_text.get("1.0", "end-1c"),
+            "12345_p")
+        self.assertEqual(self.app.number_start_var.get(), "1")
+        self.assertEqual(self.app.number_pad_var.get(), "3")
+        self.assertEqual(self.app.number_sep_var.get(), "")
+        self.assertEqual(self.app.sort_var.get(), "手动排序")
+
+        values = [
+            self.app.tree.item(row)["values"]
+            for row in self.app.tree.get_children()
+        ]
+        self.assertEqual(
+            [value[3] for value in values],
+            ["12345_p001.jpg", "12345_p002.jpg", "12345_p003.jpg"])
+
+    def test_sequential_numbering_starts_from_first_page(self) -> None:
+        self._add_photos("12345_p1.jpg", "12345_p0.jpg")
+        self.app._apply_sequential_numbering()
+        self.assertEqual(self.app.number_start_var.get(), "0")
+        values = [
+            self.app.tree.item(row)["values"]
+            for row in self.app.tree.get_children()
+        ]
+        self.assertEqual(
+            [value[3] for value in values],
+            ["12345_p000.jpg", "12345_p001.jpg"])
 
 
 class HighDpiTests(unittest.TestCase):

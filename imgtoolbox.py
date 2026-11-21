@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import os
 import queue
 import sys
 import threading
@@ -47,6 +48,7 @@ from imgtoolbox_core import (
     process_photo,
     read_photo,
     sort_photos,
+    split_trailing_digits,
     validate_format_spec,
     validate_rename_rule,
     validate_resize_spec,
@@ -288,6 +290,9 @@ class App:
         self.number_sep_var = tk.StringVar(value="_")
         self.number_pos_var = tk.StringVar(value="后缀")
         self.number_order_var = tk.StringVar(value="升序")
+        self.custom_on_var = tk.BooleanVar(value=False)
+        self.page_pad_var = tk.BooleanVar(value=False)
+        self.custom_hint_var = tk.StringVar(value="")
 
         # 分区二：改分辨率
         self.resize_mode_var = tk.StringVar(value="按宽度")
@@ -301,6 +306,8 @@ class App:
 
         # 分区四：导出 PDF
         self.pdf_uniform_var = tk.BooleanVar(value=True)
+        self.pdf_jpeg_var = tk.BooleanVar(value=True)
+        self.pdf_quality_var = tk.IntVar(value=QUALITY_DEFAULT)
         self.pdf_path_var = tk.StringVar(value="")
 
         self.tab_summary_vars = {
@@ -318,11 +325,13 @@ class App:
             self.number_on_var, self.number_start_var,
             self.number_step_var, self.number_pad_var,
             self.number_sep_var, self.number_pos_var,
-            self.number_order_var,
+            self.number_order_var, self.custom_on_var,
+            self.page_pad_var,
             self.resize_mode_var, self.resize_value_var,
             self.resize_upscale_var,
             self.format_var, self.quality_var, self.change_ext_var,
-            self.pdf_uniform_var, self.pdf_path_var,
+            self.pdf_uniform_var, self.pdf_jpeg_var,
+            self.pdf_quality_var, self.pdf_path_var,
         )
         for variable in watched:
             variable.trace_add("write", self._on_settings_changed)
@@ -489,72 +498,152 @@ class App:
         self.notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
 
         self.tab_frames: dict[str, ttk.Frame] = {}
+        self.tab_bodies: dict[str, ttk.Frame] = {}
+        self.tab_canvases: dict[str, tk.Canvas] = {}
         for tab, title in (
             ("rename", "批量重命名"),
             ("resize", "改分辨率"),
             ("format", "转格式"),
             ("pdf", "导出 PDF"),
         ):
-            frame = ttk.Frame(self.notebook, padding=self._pad(10, 8))
-            frame.columnconfigure(0, weight=1)
+            frame = ttk.Frame(self.notebook)
             self.notebook.add(frame, text=title)
             self.tab_frames[tab] = frame
+            body, canvas = self._make_scrollable_tab(frame)
+            self.tab_bodies[tab] = body
+            self.tab_canvases[tab] = canvas
 
-        self._build_rename_tab(self.tab_frames["rename"])
-        self._build_resize_tab(self.tab_frames["resize"])
-        self._build_format_tab(self.tab_frames["format"])
-        self._build_pdf_tab(self.tab_frames["pdf"])
+        self._build_rename_tab(self.tab_bodies["rename"])
+        self._build_resize_tab(self.tab_bodies["resize"])
+        self._build_format_tab(self.tab_bodies["format"])
+        self._build_pdf_tab(self.tab_bodies["pdf"])
+        for tab, body in self.tab_bodies.items():
+            self._bind_tab_wheel(body, self.tab_canvases[tab])
 
         ttk.Label(
             parent, textvariable=self.tab_hint_var, foreground="#666",
             wraplength=self._px(400),
         ).grid(row=1, column=0, sticky="w", pady=(self._px(6), 0))
 
+    def _make_scrollable_tab(
+        self, outer: ttk.Frame) -> tuple[ttk.Frame, tk.Canvas]:
+        """把分区内容放进可竖向滚动的画布，窗口变矮时仍能看到全部设置。"""
+        outer.columnconfigure(0, weight=1)
+        outer.rowconfigure(0, weight=1)
+
+        background = (
+            self.style.lookup("TFrame", "background")
+            or self.root.cget("background")
+        )
+        canvas = tk.Canvas(
+            outer, highlightthickness=0, borderwidth=0,
+            background=background,
+        )
+        canvas.grid(row=0, column=0, sticky="nsew")
+        scrollbar = ttk.Scrollbar(
+            outer, orient="vertical", command=canvas.yview)
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        canvas.configure(yscrollcommand=scrollbar.set)
+
+        inner = ttk.Frame(canvas, padding=self._pad(10, 8))
+        window = canvas.create_window((0, 0), window=inner, anchor="nw")
+
+        def sync(_event: object = None) -> None:
+            canvas.configure(scrollregion=canvas.bbox("all"))
+
+        def resize(event: tk.Event) -> None:
+            canvas.itemconfigure(window, width=event.width)
+            sync()
+
+        inner.bind("<Configure>", sync)
+        canvas.bind("<Configure>", resize)
+        canvas.bind(
+            "<MouseWheel>",
+            lambda event: self._scroll_tab(canvas, event))
+        return inner, canvas
+
+    def _bind_tab_wheel(self, widget: tk.Widget,
+                        canvas: tk.Canvas) -> None:
+        widget.bind(
+            "<MouseWheel>",
+            lambda event, c=canvas: self._scroll_tab(c, event),
+            add="+",
+        )
+        for child in widget.winfo_children():
+            if isinstance(
+                child,
+                (tk.Text, ttk.Combobox, ttk.Spinbox, ttk.Treeview),
+            ):
+                continue
+            self._bind_tab_wheel(child, canvas)
+
+    @staticmethod
+    def _scroll_tab(canvas: tk.Canvas, event: tk.Event) -> None:
+        try:
+            canvas.yview_scroll(int(-event.delta / 120), "units")
+        except (tk.TclError, ValueError):
+            pass
+
     # ---------------------------------------------------------- 分区一
 
     def _build_rename_tab(self, f: ttk.Frame) -> None:
+        self.rename_replace_widgets: list[tk.Widget] = []
+
         replace_box = ttk.LabelFrame(
             f, text="① 查找替换", padding=self._pad(8))
         replace_box.grid(row=0, column=0, sticky="ew")
         replace_box.columnconfigure(1, weight=1)
         replace_box.columnconfigure(3, weight=1)
 
-        ttk.Checkbutton(
+        replace_check = ttk.Checkbutton(
             replace_box, text="启用查找替换", variable=self.replace_on_var,
-        ).grid(row=0, column=0, columnspan=4, sticky="w")
+        )
+        replace_check.grid(row=0, column=0, columnspan=4, sticky="w")
 
         ttk.Label(replace_box, text="查找").grid(
             row=1, column=0, sticky="w", pady=(self._px(6), 0))
-        ttk.Entry(
+        find_entry = ttk.Entry(
             replace_box, textvariable=self.find_var,
-        ).grid(row=1, column=1, sticky="ew", padx=(self._px(6), self._px(12)),
-               pady=(self._px(6), 0))
+        )
+        find_entry.grid(row=1, column=1, sticky="ew",
+                        padx=(self._px(6), self._px(12)),
+                        pady=(self._px(6), 0))
         ttk.Label(replace_box, text="替换为").grid(
             row=1, column=2, sticky="w", pady=(self._px(6), 0))
-        ttk.Entry(
+        replace_entry = ttk.Entry(
             replace_box, textvariable=self.replace_with_var,
-        ).grid(row=1, column=3, sticky="ew", padx=(self._px(6), 0),
-               pady=(self._px(6), 0))
+        )
+        replace_entry.grid(row=1, column=3, sticky="ew",
+                           padx=(self._px(6), 0),
+                           pady=(self._px(6), 0))
 
         options = ttk.Frame(replace_box)
         options.grid(row=2, column=0, columnspan=4, sticky="w",
                      pady=(self._px(6), 0))
-        ttk.Checkbutton(
+        regex_check = ttk.Checkbutton(
             options, text="按正则表达式", variable=self.regex_var,
-        ).pack(side="left")
-        ttk.Checkbutton(
+        )
+        regex_check.pack(side="left")
+        case_check = ttk.Checkbutton(
             options, text="区分大小写", variable=self.case_var,
-        ).pack(side="left", padx=(self._px(14), 0))
+        )
+        case_check.pack(side="left", padx=(self._px(14), 0))
         ttk.Label(
             options, text="替换串可用 \\1 引用分组",
             foreground="#777",
         ).pack(side="left", padx=(self._px(14), 0))
+
+        self.rename_replace_widgets.extend([
+            replace_check, find_entry, replace_entry,
+            regex_check, case_check,
+        ])
 
         prefix_box = ttk.LabelFrame(
             f, text="② 加前缀", padding=self._pad(8))
         prefix_box.grid(row=1, column=0, sticky="ew",
                         pady=(self._px(8), 0))
         prefix_box.columnconfigure(1, weight=1)
+        self.prefix_box = prefix_box
         ttk.Checkbutton(
             prefix_box, text="启用前缀", variable=self.prefix_on_var,
         ).grid(row=0, column=0, columnspan=2, sticky="w")
@@ -569,6 +658,7 @@ class App:
             f, text="③ 重新编号", padding=self._pad(8))
         number_box.grid(row=2, column=0, sticky="ew",
                         pady=(self._px(8), 0))
+        self.number_box = number_box
         for column in (1, 3):
             number_box.columnconfigure(column, weight=1)
 
@@ -625,10 +715,81 @@ class App:
         ).grid(row=4, column=0, columnspan=4, sticky="w",
                pady=(self._px(6), 0))
 
+        custom_box = ttk.LabelFrame(
+            f, text="④ 自定义重命名 / 页码补零", padding=self._pad(6))
+        custom_box.grid(row=3, column=0, sticky="ew",
+                        pady=(self._px(6), 0))
+        custom_box.columnconfigure(0, weight=1)
+
+        self.custom_check = ttk.Checkbutton(
+            custom_box,
+            text="启用自定义重命名（不进行正则匹配，直接用下面的名字）",
+            variable=self.custom_on_var,
+            command=self._on_custom_mode_toggle,
+        )
+        self.custom_check.grid(
+            row=0, column=0, columnspan=2, sticky="w")
+
+        self.page_pad_check = ttk.Checkbutton(
+            custom_box,
+            text="页码补零（保留原页码，只把末尾 1–2 位补到 3 位）",
+            variable=self.page_pad_var,
+            command=self._on_page_pad_toggle,
+        )
+        self.page_pad_check.grid(
+            row=1, column=0, columnspan=2, sticky="w",
+            pady=(self._px(2), 0))
+
+        self.custom_names_text = tk.Text(
+            custom_box, height=3, width=34, wrap="none", undo=True,
+            font=tkfont.nametofont("TkFixedFont"),
+            relief="solid", borderwidth=1,
+        )
+        self.custom_names_text.grid(
+            row=2, column=0, sticky="ew", pady=(self._px(4), 0))
+        custom_scroll = ttk.Scrollbar(
+            custom_box, orient="vertical",
+            command=self.custom_names_text.yview)
+        custom_scroll.grid(
+            row=2, column=1, sticky="ns", pady=(self._px(4), 0))
+        self.custom_names_text.configure(yscrollcommand=custom_scroll.set)
+        self.custom_names_text.edit_modified(False)
+        self.custom_names_text.bind(
+            "<<Modified>>", self._on_custom_text_modified)
+
+        custom_buttons = ttk.Frame(custom_box)
+        custom_buttons.grid(
+            row=3, column=0, columnspan=2, sticky="w",
+            pady=(self._px(4), 0))
+        custom_button_map: dict[str, ttk.Button] = {}
+        for index, (text, command) in enumerate((
+            ("按原命名排序", self._sort_by_original_name),
+            ("上移", lambda: self._move_current(-1)),
+            ("下移", lambda: self._move_current(1)),
+            ("连续编号", self._apply_sequential_numbering),
+            ("填入原名", self._fill_custom_from_names),
+            ("清空", self._clear_custom_names),
+        )):
+            button = ttk.Button(
+                custom_buttons, text=text, command=command)
+            button.grid(
+                row=0 if index < 4 else 1,
+                column=index if index < 4 else index - 4,
+                sticky="w", padx=(0, self._px(4)), pady=(0, self._px(2)))
+            custom_button_map[text] = button
+        self.custom_fill_button = custom_button_map["填入原名"]
+        self.custom_clear_button = custom_button_map["清空"]
+
+        ttk.Label(
+            custom_box, textvariable=self.custom_hint_var,
+            foreground="#555", wraplength=self._px(390),
+        ).grid(row=4, column=0, columnspan=2, sticky="w",
+               pady=(self._px(4), 0))
+
         ttk.Label(
             f, textvariable=self.tab_summary_vars["rename"],
             foreground="#333", wraplength=self._px(400),
-        ).grid(row=3, column=0, sticky="w", pady=(self._px(10), 0))
+        ).grid(row=4, column=0, sticky="w", pady=(self._px(8), 0))
 
     # ---------------------------------------------------------- 分区二
 
@@ -720,17 +881,39 @@ class App:
             variable=self.pdf_uniform_var,
         ).grid(row=0, column=0, sticky="w")
 
+        compress_line = ttk.Frame(f)
+        compress_line.grid(row=1, column=0, sticky="w",
+                           pady=(self._px(6), 0))
+        self.pdf_jpeg_check = ttk.Checkbutton(
+            compress_line,
+            text="PNG / WebP 统一转成 JPEG（体积通常更小，有损）",
+            variable=self.pdf_jpeg_var,
+        )
+        self.pdf_jpeg_check.pack(side="left")
+        ttk.Label(compress_line, text="质量").pack(
+            side="left", padx=(self._px(10), self._px(4)))
+        self.pdf_quality_spin = ttk.Spinbox(
+            compress_line, from_=60, to=100,
+            textvariable=self.pdf_quality_var, width=5,
+        )
+        self.pdf_quality_spin.pack(side="left")
+        ttk.Label(compress_line, text="（60–100）").pack(
+            side="left", padx=(self._px(4), 0))
+
         ttk.Label(
             f,
             text="一图一页，页面尺寸默认 = 图片像素尺寸（1 px = 1 pt）；"
                  "页序 = 左栏顺序。导出的是当前磁盘上的原图，"
-                 "不受另外三个分区设置影响。",
+                 "不受另外三个分区设置影响。\n"
+                 "默认把 PNG / WebP 转成 JPEG 再嵌入：体积通常更小、"
+                 "画质有损，透明区域会填白；JPEG 原样嵌入。"
+                 "取消勾选才保留 PNG / WebP 的无损写入。",
             foreground="#666", wraplength=self._px(400),
-        ).grid(row=1, column=0, sticky="w", pady=(self._px(6), self._px(12)))
+        ).grid(row=2, column=0, sticky="w", pady=(self._px(6), self._px(10)))
 
-        ttk.Label(f, text="输出 PDF").grid(row=2, column=0, sticky="w")
+        ttk.Label(f, text="输出 PDF").grid(row=3, column=0, sticky="w")
         path_line = ttk.Frame(f)
-        path_line.grid(row=3, column=0, sticky="ew")
+        path_line.grid(row=4, column=0, sticky="ew")
         path_line.columnconfigure(0, weight=1)
         ttk.Entry(
             path_line, textvariable=self.pdf_path_var,
@@ -745,12 +928,12 @@ class App:
             text="留空 = 第一张图片所在文件夹下的 "
                  "<文件夹名>_合并_<日期>.pdf（自动避让已有文件）",
             foreground="#777", wraplength=self._px(400),
-        ).grid(row=4, column=0, sticky="w", pady=(self._px(4), 0))
+        ).grid(row=5, column=0, sticky="w", pady=(self._px(4), 0))
 
         ttk.Label(
             f, textvariable=self.tab_summary_vars["pdf"],
             foreground="#333", wraplength=self._px(400),
-        ).grid(row=5, column=0, sticky="w", pady=(self._px(12), 0))
+        ).grid(row=6, column=0, sticky="w", pady=(self._px(12), 0))
 
     # ------------------------------------------------------------ 底栏
 
@@ -1141,6 +1324,132 @@ class App:
         self._refresh_all()
         self.status_var.set("已恢复自动排序")
 
+    # ---------------------------------------------------- 自定义重命名辅助
+
+    def _custom_name_lines(self) -> list[str]:
+        if not hasattr(self, "custom_names_text"):
+            return []
+        raw = self.custom_names_text.get("1.0", "end-1c")
+        return [line.strip() for line in raw.splitlines() if line.strip()]
+
+    def _on_custom_text_modified(self, _event: object = None) -> None:
+        if self._building:
+            return
+        try:
+            if not self.custom_names_text.edit_modified():
+                return
+            self.custom_names_text.edit_modified(False)
+        except tk.TclError:
+            return
+        self._schedule_refresh()
+
+    def _sort_by_original_name(self) -> None:
+        if self.busy:
+            return
+        if not self.photos:
+            self.status_var.set("先添加图片，再按原命名排序")
+            return
+        # 先按原文件名自然升序排好，再切到手动排序，让上移/下移立即可用。
+        self.sort_var.set("文件名（自然排序）")
+        self.order_var.set("升序")
+        self._apply_sort()
+        self._enter_manual()
+        self._refresh_all()
+        if self.page_pad_var.get():
+            self.status_var.set(
+                "已按原文件名升序排序并进入手动排序；"
+                "页码补零仍按每张图自己的名字处理")
+        else:
+            self.status_var.set(
+                "已按原文件名升序排序并进入手动排序；上移/下移后，"
+                "自定义名称仍按当前顺序逐行对应")
+
+    def _on_custom_mode_toggle(self) -> None:
+        if self.custom_on_var.get() and self.page_pad_var.get():
+            self.page_pad_var.set(False)
+
+    def _on_page_pad_toggle(self) -> None:
+        if self.page_pad_var.get() and self.custom_on_var.get():
+            self.custom_on_var.set(False)
+
+    def _apply_sequential_numbering(self) -> None:
+        """按原文件名排序，用共同前缀 + 3 位连续编号强制改名。"""
+        if self.busy:
+            return
+        if not self._selected_photos():
+            self.status_var.set("先在左侧勾选要处理的图片")
+            return
+
+        self.page_pad_var.set(False)
+        self.sort_var.set("文件名（自然排序）")
+        self.order_var.set("升序")
+        self._apply_sort()
+        self._enter_manual()
+
+        photos = self._selected_photos()
+        if not photos:
+            return
+        bases = [
+            split_trailing_digits(photo.path.stem)[0]
+            for photo in photos
+        ]
+        prefix = os.path.commonprefix(bases) if bases else ""
+        fallback = not prefix
+        if fallback:
+            prefix = "图片"
+
+        _first_prefix, first_digits = split_trailing_digits(
+            photos[0].path.stem)
+        start = int(first_digits) if first_digits else 1
+
+        self.custom_names_text.configure(state="normal")
+        self.custom_names_text.delete("1.0", "end")
+        self.custom_names_text.insert("1.0", prefix)
+        self.custom_names_text.edit_modified(False)
+        self.custom_on_var.set(True)
+        self.number_on_var.set(True)
+        self.number_start_var.set(str(start))
+        self.number_step_var.set("1")
+        self.number_pad_var.set("3")
+        self.number_sep_var.set("")
+        self.number_pos_var.set("后缀")
+        self.number_order_var.set("升序")
+        self._refresh_all()
+
+        text = (
+            f"已按原文件名排序：统一前缀「{prefix}」+ 3 位编号"
+            f"（从 {start} 开始）；可用上移/下移调整顺序")
+        if fallback:
+            text += "。未找到共同前缀，已用「图片」作基础名，可直接修改"
+        self.status_var.set(text)
+
+    def _fill_custom_from_names(self) -> None:
+        if self.busy:
+            return
+        photos = self._selected_photos()
+        if not photos:
+            self.status_var.set("先在左侧勾选要处理的图片")
+            return
+        self.page_pad_var.set(False)
+        self.custom_names_text.configure(state="normal")
+        text = "\n".join(photo.path.stem for photo in photos)
+        self.custom_names_text.delete("1.0", "end")
+        self.custom_names_text.insert("1.0", text)
+        self.custom_names_text.edit_modified(False)
+        self.custom_on_var.set(True)
+        self._schedule_refresh()
+        self.status_var.set(
+            f"已填入 {len(photos)} 个原名（不含后缀），可直接修改")
+
+    def _clear_custom_names(self) -> None:
+        if self.busy:
+            return
+        self.page_pad_var.set(False)
+        self.custom_names_text.configure(state="normal")
+        self.custom_names_text.delete("1.0", "end")
+        self.custom_names_text.edit_modified(False)
+        self._schedule_refresh()
+
     # ------------------------------------------------------------ 计划
 
     def _read_int(self, variable: tk.StringVar, default: int) -> int:
@@ -1178,6 +1487,10 @@ class App:
             number_pos=(
                 "prefix" if self.number_pos_var.get() == "前缀" else "suffix"),
             number_sep=self.number_sep_var.get(),
+            custom_on=(
+                self.custom_on_var.get() and not self.page_pad_var.get()),
+            custom_names=tuple(self._custom_name_lines()),
+            page_pad_on=self.page_pad_var.get(),
         )
         errors.extend(validate_rename_rule(rule))
         return rule, errors
@@ -1233,6 +1546,15 @@ class App:
         except ImageToolboxError as exc:
             return Path("album.pdf"), [str(exc)]
 
+    def _read_pdf_jpeg_quality(self) -> int | None:
+        if not self.pdf_jpeg_var.get():
+            return None
+        try:
+            quality = int(self.pdf_quality_var.get())
+        except (ValueError, tk.TclError):
+            quality = QUALITY_DEFAULT
+        return max(60, min(100, quality))
+
     def _recompute_plan(self) -> None:
         tab = self._current_tab()
         selected = self._selected_photos()
@@ -1261,6 +1583,16 @@ class App:
         if tab == "rename":
             rule, rule_errors = self._read_rename_rule()
             errors.extend(rule_errors)
+            if (
+                rule.custom_on
+                and not rule.page_pad_on
+                and rule.custom_names
+                and len(rule.custom_names) not in (1, len(selected))
+            ):
+                errors.append(
+                    f"自定义名称填了 {len(rule.custom_names)} 行，"
+                    f"但勾选了 {len(selected)} 张；"
+                    "只写 1 行表示所有图片统一使用这个名字")
             if not errors:
                 self.plan = plan_rename(
                     selected, rule, in_place, out_dir, overwrite)
@@ -1389,8 +1721,14 @@ class App:
             changed = sum(1 for item in plan if item.changed and item.ok)
             conflicts = sum(
                 1 for item in plan if item.status == "conflict")
+            page_pad_on = bool(self.page_pad_var.get())
+            custom_on = bool(self.custom_on_var.get()) and not page_pad_on
+            custom_names = self._custom_name_lines() if custom_on else []
             number_on = self.number_on_var.get()
-            if number_on:
+            if page_pad_on:
+                self.number_preview_var.set(
+                    "页码补零不使用编号设置，只补末尾 1–2 位数字。")
+            elif number_on:
                 width = max(1, min(12, self._read_int(
                     self.number_pad_var, 3)))
                 start = self._read_int(self.number_start_var, 1)
@@ -1411,10 +1749,42 @@ class App:
                 text = "先勾选要处理的图片。"
             elif self.plan_errors:
                 text = "参数有误：" + "；".join(self.plan_errors)
+            elif page_pad_on:
+                skipped = sum(
+                    1 for item in plan if item.status == STATUS_SKIP)
+                text = f"页码补零：{changed} 个文件名会变"
+                if skipped:
+                    text += f"，{skipped} 个无需处理"
+                text += "。"
+                if conflicts:
+                    text += f" ⚠ 有 {conflicts} 个重名，无法执行。"
+            elif custom_on:
+                if not custom_names:
+                    text = "已启用自定义重命名：请在 ④ 中填写名称。"
+                elif len(custom_names) == 1:
+                    text = f"统一名称「{custom_names[0]}」→ {len(selected)} 张"
+                    if number_on:
+                        text += "，③ 编号会叠加。"
+                    elif len(selected) > 1:
+                        text += "；只写 1 行时需要启用 ③ 编号，否则会重名。"
+                elif len(custom_names) == len(selected):
+                    text = (
+                        f"逐行对应 {len(selected)} 张；"
+                        "可用「按原命名排序」后上移/下移调整顺序。")
+                else:
+                    text = (
+                        f"已填 {len(custom_names)} 行，"
+                        f"与勾选的 {len(selected)} 张不匹配；"
+                        "只写 1 行表示统一名称。")
+
+                if custom_names and len(custom_names) in (1, len(selected)):
+                    text += f"其中 {changed} 个文件名会变。"
+                    if conflicts:
+                        text += f" ⚠ 有 {conflicts} 个重名，无法执行。"
             elif not (
                 self.replace_on_var.get()
                 or self.prefix_on_var.get()
-                or self.number_on_var.get()
+                or number_on
             ):
                 text = "还没有启用任何规则，文件名不会改变。"
             else:
@@ -1491,16 +1861,14 @@ class App:
                     width = max(
                         (photo.width for photo in selected
                          if photo.width > 0), default=0)
-                pixels = 0.0
-                for item in plan:
-                    if item.page_size:
-                        pixels += item.page_size[0] * item.page_size[1]
-                estimate = pixels * 0.5
+                quality = self._read_pdf_jpeg_quality()
                 text = f"共 {len(selected)} 页"
                 if width:
                     text += f"，统一宽度 {width} pt"
-                if estimate:
-                    text += f"，粗估 {estimate / (1024 * 1024):.1f} MB"
+                if quality is None:
+                    text += "，保留原格式"
+                else:
+                    text += f"，PNG/WebP 转 JPEG（质量 {quality}）"
                 text += f"。输出：{self.pdf_target or '（未定）'}"
             self.tab_summary_vars["pdf"].set(text)
 
@@ -1573,8 +1941,77 @@ class App:
         self.resize_unit_var.set(
             "%" if self.resize_mode_var.get() == "按百分比" else "px")
 
+        # ④ 自定义重命名 / 页码补零：① 查找替换整块停用（不做正则匹配）
+        page_pad_on = bool(self.page_pad_var.get())
+        custom_on = bool(self.custom_on_var.get()) and not page_pad_on
+        try:
+            for widget in getattr(self, "rename_replace_widgets", ()):
+                widget.configure(
+                    state="disabled"
+                    if busy or custom_on or page_pad_on else "normal")
+        except tk.TclError:
+            pass
+        try:
+            off = busy or page_pad_on
+            self.custom_names_text.configure(
+                state="disabled" if off else "normal")
+            self.custom_check.configure(
+                state="disabled" if off else "normal")
+            self.custom_fill_button.configure(
+                state="disabled" if off else "normal")
+            self.custom_clear_button.configure(
+                state="disabled" if off else "normal")
+            self._set_children_state(
+                self.prefix_box, "disabled" if off else "!disabled")
+            self._set_children_state(
+                self.number_box, "disabled" if off else "!disabled")
+        except (tk.TclError, AttributeError):
+            pass
+
+        if page_pad_on:
+            hint = (
+                "页码补零：只把末尾 1–2 位数字补到 3 位"
+                "（p1→p001、p10→p010）；排序/手动调整只影响列表顺序。")
+        elif custom_on:
+            lines = self._custom_name_lines()
+            selected_count = len(self.selected)
+            if not lines:
+                hint = (
+                    "已启用：请填写名称。1 行 = 统一名称，"
+                    "多行 = 逐行对应。")
+            elif len(lines) == 1:
+                if self.number_on_var.get():
+                    hint = (
+                        f"1 行统一名称，已选 {selected_count} 张；"
+                        "③ 编号会叠加。")
+                else:
+                    hint = (
+                        f"1 行统一名称，已选 {selected_count} 张；"
+                        "只写 1 行时请启用 ③ 编号，否则会重名。")
+            elif len(lines) == selected_count:
+                hint = (
+                    f"已填 {len(lines)} 行 = 已选 {selected_count} 张；"
+                    "可排序后上移/下移调整对应关系。")
+            else:
+                hint = (
+                    f"已填 {len(lines)} 行，已选 {selected_count} 张："
+                    "行数需为 1，或与勾选数相同。")
+        else:
+            hint = (
+                "勾选后生效：1 行 = 统一名称，多行 = 逐行对应；"
+                "带 .jpg 等后缀会连后缀一起改。")
+        self.custom_hint_var.set(hint)
+
         in_place = bool(self.in_place_var.get())
         pdf_tab = tab == "pdf"
+        try:
+            self.pdf_jpeg_check.configure(
+                state="disabled" if busy else "normal")
+            self.pdf_quality_spin.configure(
+                state="disabled"
+                if busy or not self.pdf_jpeg_var.get() else "normal")
+        except (tk.TclError, AttributeError):
+            pass
         try:
             self.out_dir_entry.configure(
                 state="disabled" if busy or pdf_tab or in_place else "normal")
@@ -1761,7 +2198,7 @@ class App:
             threading.Thread(
                 target=self._pdf_worker,
                 args=(list(plan), target, bool(self.pdf_uniform_var.get()),
-                      self.cancel_event),
+                      self._read_pdf_jpeg_quality(), self.cancel_event),
                 daemon=True,
             ).start()
         else:
@@ -1940,6 +2377,7 @@ class App:
         plan: list[PlanItem],
         target: Path,
         uniform: bool,
+        jpeg_quality: int | None,
         cancel: threading.Event,
     ) -> None:
         try:
@@ -1947,6 +2385,7 @@ class App:
                 [item.photo.path for item in plan],
                 target,
                 uniform_width=uniform,
+                jpeg_quality=jpeg_quality,
                 progress=lambda done, total: self.events.put((
                     "job_progress", done, total, f"正在写入 PDF {done}/{total}",
                 )),
