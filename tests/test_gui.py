@@ -148,7 +148,8 @@ class GuiPreviewTests(unittest.TestCase):
         self.app._refresh_all()
         self.assertIsNotNone(self.app.pdf_target)
         assert self.app.pdf_target is not None
-        self.assertIn("合并", self.app.pdf_target.name)
+        self.assertEqual(
+            self.app.pdf_target.name, f"{self.tmp.name}.pdf")
         self.assertEqual((self.app.plan or [])[0].page_index, 1)
 
     def test_pdf_defaults_to_jpeg_conversion(self) -> None:

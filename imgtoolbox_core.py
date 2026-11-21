@@ -984,24 +984,13 @@ def plan_format(
 
 # ---------------------------------------------------------------- PDF
 
-def default_pdf_path(
-    photos: Sequence[Photo],
-    now: datetime | None = None,
-) -> Path:
-    """为「PDF 路径留空」生成一个不会覆盖已有文件的默认名字。"""
+def default_pdf_path(photos: Sequence[Photo]) -> Path:
+    """默认写到第一张图所在文件夹，文件名直接用文件夹名（如相册.pdf）。"""
     if not photos:
         raise ImageToolboxError("没有可用的图片，PDF 未生成")
     folder = photos[0].path.parent
     base = _sanitize_component(folder.name or photos[0].path.stem)
-    stamp = (now or datetime.now()).strftime("%Y%m%d")
-    for number in range(1, 1000):
-        name = f"{base}_合并_{stamp}.pdf"
-        if number > 1:
-            name = f"{base}_合并_{stamp}_{number}.pdf"
-        candidate = folder / name
-        if not candidate.exists():
-            return candidate
-    raise ImageToolboxError("无法为 PDF 生成可用的默认文件名")
+    return folder / f"{base}.pdf"
 
 
 def plan_pdf(

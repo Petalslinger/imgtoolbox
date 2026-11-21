@@ -925,8 +925,8 @@ class App:
 
         ttk.Label(
             f,
-            text="留空 = 第一张图片所在文件夹下的 "
-                 "<文件夹名>_合并_<日期>.pdf（自动避让已有文件）",
+            text="留空 = 第一张图片所在文件夹下的 <文件夹名>.pdf"
+                 "（已存在需勾选“覆盖同名文件”）",
             foreground="#777", wraplength=self._px(400),
         ).grid(row=5, column=0, sticky="w", pady=(self._px(4), 0))
 

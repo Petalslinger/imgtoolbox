@@ -812,16 +812,13 @@ class PdfTests(TempDirTestCase):
         self.assertEqual(plan[0].page_size, (400.0, 200.0))
         self.assertEqual(plan[1].page_size, (400.0, 800.0))
 
-    def test_default_pdf_path_avoids_existing(self) -> None:
+    def test_default_pdf_path_uses_folder_name(self) -> None:
         photos = self.photos("a.jpg")
-        path = core.default_pdf_path(
-            photos, now=datetime(2026, 1, 2, 3, 4, 5))
-        self.assertEqual(path.name, f"{self.tmp.name}_合并_20260102.pdf")
+        path = core.default_pdf_path(photos)
+        self.assertEqual(path, self.tmp / f"{self.tmp.name}.pdf")
+        # 同名文件已存在时仍使用同一个默认名，由“覆盖同名文件”决定是否写入
         path.write_bytes(b"%PDF")
-        second = core.default_pdf_path(
-            photos, now=datetime(2026, 1, 2, 3, 4, 5))
-        self.assertEqual(
-            second.name, f"{self.tmp.name}_合并_20260102_2.pdf")
+        self.assertEqual(core.default_pdf_path(photos), path)
 
     def test_orientation_matrices_match_pillow(self) -> None:
         """EXIF 方向矩阵必须和 PIL 的 exif_transpose 逐像素一致。"""
