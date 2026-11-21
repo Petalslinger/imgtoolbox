@@ -22,6 +22,8 @@ from pathlib import Path
 from tkinter import filedialog, font as tkfont, messagebox, ttk
 import tkinter as tk
 
+from PIL import Image, ImageOps, ImageTk
+
 from imgtoolbox_core import (
     FORMAT_EXTENSIONS,
     FORMAT_LABELS,
@@ -184,6 +186,36 @@ def ui_scale_for_dpi(dpi: float) -> float:
     return max(1.0, min(3.0, dpi / 96.0))
 
 
+def format_file_size(size: int) -> str:
+    """把字节数格式化成 B / KB / MB，用于预览信息。"""
+    if size >= 1024 * 1024:
+        return f"{size / (1024 * 1024):.1f} MB"
+    if size >= 1024:
+        return f"{size / 1024:.0f} KB"
+    return f"{size} B"
+
+
+def preview_position(
+    mouse_x: int,
+    mouse_y: int,
+    width: int,
+    height: int,
+    screen_width: int,
+    screen_height: int,
+    gap: int = 12,
+) -> tuple[int, int]:
+    """预览窗口位置：优先鼠标右下方，越界时翻到左上并夹在屏幕内。"""
+    x = mouse_x + gap
+    y = mouse_y + gap
+    if x + width > screen_width:
+        x = mouse_x - width - gap
+    if y + height > screen_height:
+        y = mouse_y - height - gap
+    x = max(0, min(x, screen_width - width))
+    y = max(0, min(y, screen_height - height))
+    return x, y
+
+
 class App:
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -202,6 +234,12 @@ class App:
         self._poll_id: str | None = None
         self._refresh_job: str | None = None
         self._busy_widgets: list[tk.Widget] = []
+
+        # 双击预览：复用同一个 Toplevel，避免开一堆窗口
+        self._preview_window: tk.Toplevel | None = None
+        self._preview_image: ImageTk.PhotoImage | None = None
+        self._preview_label: ttk.Label | None = None
+        self._preview_info_var: tk.StringVar | None = None
 
         # 手动排序：进入前记录自动排序方式，供“还原排序”恢复
         self._auto_sort_mode = "name"
@@ -292,6 +330,7 @@ class App:
         self.number_order_var = tk.StringVar(value="升序")
         self.custom_on_var = tk.BooleanVar(value=False)
         self.page_pad_var = tk.BooleanVar(value=False)
+        self.folder_name_var = tk.BooleanVar(value=False)
         self.custom_hint_var = tk.StringVar(value="")
 
         # 分区二：改分辨率
@@ -326,7 +365,7 @@ class App:
             self.number_step_var, self.number_pad_var,
             self.number_sep_var, self.number_pos_var,
             self.number_order_var, self.custom_on_var,
-            self.page_pad_var,
+            self.page_pad_var, self.folder_name_var,
             self.resize_mode_var, self.resize_value_var,
             self.resize_upscale_var,
             self.format_var, self.quality_var, self.change_ext_var,
@@ -464,6 +503,7 @@ class App:
 
         self.tree.grid(row=0, column=0, sticky="nsew")
         self.tree.bind("<Button-1>", self._on_tree_click)
+        self.tree.bind("<Double-1>", self._on_tree_double_click)
         self.tree.bind("<space>", self._on_tree_space)
         self.tree.bind("<<TreeviewSelect>>", self._show_selected_detail)
         self.tree.bind("<Delete>", lambda _event: self.remove_selected())
@@ -480,7 +520,8 @@ class App:
             yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
 
         self.detail_var = tk.StringVar(
-            value="勾选左侧文件后，右侧四个分区分别显示处理结果")
+            value="勾选左侧文件后，右侧四个分区分别显示处理结果；"
+                  "双击某一行可预览图片")
         ttk.Label(
             left, textvariable=self.detail_var, foreground="#555",
             anchor="w", padding=self._pad(2, 6, 2, 2),
@@ -716,7 +757,8 @@ class App:
                pady=(self._px(6), 0))
 
         custom_box = ttk.LabelFrame(
-            f, text="④ 自定义重命名 / 页码补零", padding=self._pad(6))
+            f, text="④ 自定义重命名 / 文件夹名 / 页码补零",
+            padding=self._pad(6))
         custom_box.grid(row=3, column=0, sticky="ew",
                         pady=(self._px(6), 0))
         custom_box.columnconfigure(0, weight=1)
@@ -740,26 +782,37 @@ class App:
             row=1, column=0, columnspan=2, sticky="w",
             pady=(self._px(2), 0))
 
+        self.folder_name_check = ttk.Checkbutton(
+            custom_box,
+            text="直接用所在文件夹名作为文件名（忽略原文件名）",
+            variable=self.folder_name_var,
+            command=self._on_folder_name_toggle,
+        )
+        self.folder_name_check.grid(
+            row=2, column=0, columnspan=2, sticky="w",
+            pady=(self._px(2), 0))
+
         self.custom_names_text = tk.Text(
             custom_box, height=3, width=34, wrap="none", undo=True,
             font=tkfont.nametofont("TkFixedFont"),
             relief="solid", borderwidth=1,
         )
         self.custom_names_text.grid(
-            row=2, column=0, sticky="ew", pady=(self._px(4), 0))
+            row=3, column=0, sticky="ew", pady=(self._px(4), 0))
         custom_scroll = ttk.Scrollbar(
             custom_box, orient="vertical",
             command=self.custom_names_text.yview)
         custom_scroll.grid(
-            row=2, column=1, sticky="ns", pady=(self._px(4), 0))
+            row=3, column=1, sticky="ns", pady=(self._px(4), 0))
         self.custom_names_text.configure(yscrollcommand=custom_scroll.set)
+        self.custom_scroll = custom_scroll
         self.custom_names_text.edit_modified(False)
         self.custom_names_text.bind(
             "<<Modified>>", self._on_custom_text_modified)
 
         custom_buttons = ttk.Frame(custom_box)
         custom_buttons.grid(
-            row=3, column=0, columnspan=2, sticky="w",
+            row=4, column=0, columnspan=2, sticky="w",
             pady=(self._px(4), 0))
         custom_button_map: dict[str, ttk.Button] = {}
         for index, (text, command) in enumerate((
@@ -783,7 +836,7 @@ class App:
         ttk.Label(
             custom_box, textvariable=self.custom_hint_var,
             foreground="#555", wraplength=self._px(390),
-        ).grid(row=4, column=0, columnspan=2, sticky="w",
+        ).grid(row=5, column=0, columnspan=2, sticky="w",
                pady=(self._px(4), 0))
 
         ttk.Label(
@@ -1228,6 +1281,143 @@ class App:
             return "break"
         return None
 
+    def _on_tree_double_click(self, event: tk.Event) -> None:
+        region = self.tree.identify("region", event.x, event.y)
+        if region not in ("cell", "tree"):
+            return
+        # 勾选列的双击留给勾选操作，其余列双击打开预览
+        if self.tree.identify_column(event.x) == "#1":
+            return
+        row = self.tree.identify_row(event.y)
+        if not row:
+            return
+        photo = next(
+            (candidate for candidate in self.photos
+             if path_key(candidate.path) == path_key(row)),
+            None,
+        )
+        if photo is None:
+            return
+        self.tree.selection_set(row)
+        self.tree.focus(row)
+        self._show_preview(
+            photo,
+            getattr(event, "x_root", None),
+            getattr(event, "y_root", None),
+        )
+
+    def _show_preview(
+        self,
+        photo: Photo,
+        screen_x: int | None = None,
+        screen_y: int | None = None,
+    ) -> None:
+        if screen_x is None or screen_y is None:
+            screen_x = self.root.winfo_pointerx()
+            screen_y = self.root.winfo_pointery()
+        max_width = max(
+            self._px(320),
+            min(self._px(1000),
+                self.root.winfo_screenwidth() - self._px(80)))
+        max_height = max(
+            self._px(240),
+            min(self._px(760),
+                self.root.winfo_screenheight() - self._px(140)))
+        try:
+            with Image.open(photo.path) as source:
+                if source.format == "JPEG":
+                    # 大图先让 JPEG 解码器按比例降采样，预览更快
+                    source.draft("RGB", (max_width, max_height))
+                image = ImageOps.exif_transpose(source)
+                image.thumbnail(
+                    (max_width, max_height), Image.Resampling.LANCZOS)
+                if image.mode not in ("RGB", "RGBA"):
+                    has_alpha = (
+                        "A" in image.getbands()
+                        or "transparency" in image.info)
+                    image = image.convert(
+                        "RGBA" if has_alpha else "RGB")
+                preview = ImageTk.PhotoImage(image)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror(
+                "无法预览", f"{photo.path.name}\n{exc}")
+            return
+
+        alive = False
+        if self._preview_window is not None:
+            try:
+                alive = bool(self._preview_window.winfo_exists())
+            except tk.TclError:
+                alive = False
+        if not alive:
+            self._preview_window = None
+
+        created = False
+        if self._preview_window is None:
+            window = tk.Toplevel(self.root)
+            window.withdraw()
+            self._preview_window = window
+            window.title("图片预览")
+            window.transient(self.root)
+            window.protocol("WM_DELETE_WINDOW", self._close_preview)
+            window.bind("<Escape>", lambda _event: self._close_preview())
+            self._preview_label = ttk.Label(window)
+            self._preview_label.pack(
+                padx=self._px(8), pady=(self._px(8), self._px(4)))
+            self._preview_info_var = tk.StringVar(value="")
+            ttk.Label(
+                window, textvariable=self._preview_info_var,
+                foreground="#555",
+            ).pack(padx=self._px(8), pady=(0, self._px(4)))
+            ttk.Button(
+                window, text="关闭", command=self._close_preview,
+            ).pack(pady=(0, self._px(8)))
+            created = True
+
+        self._preview_image = preview
+        if self._preview_label is not None:
+            self._preview_label.configure(image=preview)
+        try:
+            size_bytes = photo.path.stat().st_size
+        except OSError:
+            size_bytes = 0
+        size_text = (
+            f"{photo.width}×{photo.height}"
+            if photo.width > 0 and photo.height > 0 else "无法读取")
+        if self._preview_info_var is not None:
+            self._preview_info_var.set(
+                f"{photo.path.name}   {size_text}   "
+                f"{format_file_size(size_bytes)}")
+        window = self._preview_window
+        if window is None:
+            return
+        window.title(f"图片预览 - {photo.path.name}")
+        if created:
+            # 图片设置好之后再算尺寸，避免按空标签定位、随后又被撑出屏幕
+            window.update_idletasks()
+            x, y = preview_position(
+                screen_x,
+                screen_y,
+                window.winfo_reqwidth(),
+                window.winfo_reqheight(),
+                self.root.winfo_screenwidth(),
+                self.root.winfo_screenheight(),
+                self._px(12),
+            )
+            window.geometry(f"+{x}+{y}")
+        window.deiconify()
+        window.lift()
+
+    def _close_preview(self) -> None:
+        window = self._preview_window
+        self._preview_window = None
+        self._preview_image = None
+        if window is not None:
+            try:
+                window.destroy()
+            except tk.TclError:
+                pass
+
     def _on_tree_space(self, _event: tk.Event) -> str:
         if self.busy:
             return "break"
@@ -1359,18 +1549,35 @@ class App:
             self.status_var.set(
                 "已按原文件名升序排序并进入手动排序；"
                 "页码补零仍按每张图自己的名字处理")
+        elif self.folder_name_var.get():
+            self.status_var.set(
+                "已按原文件名升序排序并进入手动排序；"
+                "文件夹名命名不受顺序影响")
         else:
             self.status_var.set(
                 "已按原文件名升序排序并进入手动排序；上移/下移后，"
                 "自定义名称仍按当前顺序逐行对应")
 
     def _on_custom_mode_toggle(self) -> None:
-        if self.custom_on_var.get() and self.page_pad_var.get():
-            self.page_pad_var.set(False)
+        if self.custom_on_var.get():
+            if self.page_pad_var.get():
+                self.page_pad_var.set(False)
+            if self.folder_name_var.get():
+                self.folder_name_var.set(False)
 
     def _on_page_pad_toggle(self) -> None:
-        if self.page_pad_var.get() and self.custom_on_var.get():
-            self.custom_on_var.set(False)
+        if self.page_pad_var.get():
+            if self.custom_on_var.get():
+                self.custom_on_var.set(False)
+            if self.folder_name_var.get():
+                self.folder_name_var.set(False)
+
+    def _on_folder_name_toggle(self) -> None:
+        if self.folder_name_var.get():
+            if self.custom_on_var.get():
+                self.custom_on_var.set(False)
+            if self.page_pad_var.get():
+                self.page_pad_var.set(False)
 
     def _apply_sequential_numbering(self) -> None:
         """按原文件名排序，用共同前缀 + 3 位连续编号强制改名。"""
@@ -1381,6 +1588,7 @@ class App:
             return
 
         self.page_pad_var.set(False)
+        self.folder_name_var.set(False)
         self.sort_var.set("文件名（自然排序）")
         self.order_var.set("升序")
         self._apply_sort()
@@ -1431,6 +1639,7 @@ class App:
             self.status_var.set("先在左侧勾选要处理的图片")
             return
         self.page_pad_var.set(False)
+        self.folder_name_var.set(False)
         self.custom_names_text.configure(state="normal")
         text = "\n".join(photo.path.stem for photo in photos)
         self.custom_names_text.delete("1.0", "end")
@@ -1445,6 +1654,7 @@ class App:
         if self.busy:
             return
         self.page_pad_var.set(False)
+        self.folder_name_var.set(False)
         self.custom_names_text.configure(state="normal")
         self.custom_names_text.delete("1.0", "end")
         self.custom_names_text.edit_modified(False)
@@ -1488,9 +1698,14 @@ class App:
                 "prefix" if self.number_pos_var.get() == "前缀" else "suffix"),
             number_sep=self.number_sep_var.get(),
             custom_on=(
-                self.custom_on_var.get() and not self.page_pad_var.get()),
+                self.custom_on_var.get()
+                and not self.page_pad_var.get()
+                and not self.folder_name_var.get()),
             custom_names=tuple(self._custom_name_lines()),
             page_pad_on=self.page_pad_var.get(),
+            folder_name_on=(
+                self.folder_name_var.get()
+                and not self.page_pad_var.get()),
         )
         errors.extend(validate_rename_rule(rule))
         return rule, errors
@@ -1586,6 +1801,7 @@ class App:
             if (
                 rule.custom_on
                 and not rule.page_pad_on
+                and not rule.folder_name_on
                 and rule.custom_names
                 and len(rule.custom_names) not in (1, len(selected))
             ):
@@ -1691,7 +1907,7 @@ class App:
         if not selection:
             self.detail_var.set(
                 "勾选左侧文件后，右侧分区会显示处理结果；"
-                "选中一行可查看完整路径")
+                "选中一行可查看完整路径，双击可预览图片")
             return
         if len(selection) > 1:
             self.detail_var.set(f"已选中 {len(selection)} 行")
@@ -1722,7 +1938,11 @@ class App:
             conflicts = sum(
                 1 for item in plan if item.status == "conflict")
             page_pad_on = bool(self.page_pad_var.get())
-            custom_on = bool(self.custom_on_var.get()) and not page_pad_on
+            folder_name_on = (
+                bool(self.folder_name_var.get()) and not page_pad_on)
+            custom_on = (
+                bool(self.custom_on_var.get())
+                and not page_pad_on and not folder_name_on)
             custom_names = self._custom_name_lines() if custom_on else []
             number_on = self.number_on_var.get()
             if page_pad_on:
@@ -1758,6 +1978,23 @@ class App:
                 text += "。"
                 if conflicts:
                     text += f" ⚠ 有 {conflicts} 个重名，无法执行。"
+            elif folder_name_on:
+                folder_names = {
+                    photo.path.parent.name or photo.path.stem
+                    for photo in selected
+                }
+                if len(folder_names) == 1:
+                    label = f"「{next(iter(folder_names))}」"
+                else:
+                    label = "各自所在文件夹的名字"
+                text = f"用{label}命名 {len(selected)} 张"
+                if number_on:
+                    text += "，③ 编号会叠加"
+                text += f"。其中 {changed} 个文件名会变。"
+                if conflicts:
+                    text += (
+                        f" ⚠ 有 {conflicts} 个重名，"
+                        "同一文件夹多张时可启用 ③ 编号。")
             elif custom_on:
                 if not custom_names:
                     text = "已启用自定义重命名：请在 ④ 中填写名称。"
@@ -1941,30 +2178,56 @@ class App:
         self.resize_unit_var.set(
             "%" if self.resize_mode_var.get() == "按百分比" else "px")
 
-        # ④ 自定义重命名 / 页码补零：① 查找替换整块停用（不做正则匹配）
+        # ④ 自定义重命名 / 文件夹名 / 页码补零：① 查找替换整块停用
         page_pad_on = bool(self.page_pad_var.get())
-        custom_on = bool(self.custom_on_var.get()) and not page_pad_on
+        folder_name_on = (
+            bool(self.folder_name_var.get()) and not page_pad_on)
+        custom_on = (
+            bool(self.custom_on_var.get())
+            and not page_pad_on and not folder_name_on)
         try:
             for widget in getattr(self, "rename_replace_widgets", ()):
                 widget.configure(
                     state="disabled"
-                    if busy or custom_on or page_pad_on else "normal")
+                    if busy or custom_on or page_pad_on or folder_name_on
+                    else "normal")
         except tk.TclError:
             pass
         try:
-            off = busy or page_pad_on
+            custom_off = busy or page_pad_on or folder_name_on
             self.custom_names_text.configure(
-                state="disabled" if off else "normal")
+                state="disabled" if custom_off else "normal")
             self.custom_check.configure(
-                state="disabled" if off else "normal")
+                state="disabled" if custom_off else "normal")
             self.custom_fill_button.configure(
-                state="disabled" if off else "normal")
+                state="disabled" if custom_off else "normal")
             self.custom_clear_button.configure(
-                state="disabled" if off else "normal")
+                state="disabled" if custom_off else "normal")
+            self.page_pad_check.configure(
+                state="disabled" if busy or folder_name_on else "normal")
+            self.folder_name_check.configure(
+                state="disabled" if busy or page_pad_on else "normal")
+            number_off = busy or page_pad_on
             self._set_children_state(
-                self.prefix_box, "disabled" if off else "!disabled")
+                self.prefix_box, "disabled" if number_off else "!disabled")
             self._set_children_state(
-                self.number_box, "disabled" if off else "!disabled")
+                self.number_box, "disabled" if number_off else "!disabled")
+        except (tk.TclError, AttributeError):
+            pass
+
+        # 文件夹名 / 页码补零模式不使用自定义名单，收起文本框和“填入/清空”，
+        # 让下面的摘要仍然留在可视区域。
+        try:
+            if page_pad_on or folder_name_on:
+                self.custom_names_text.grid_remove()
+                self.custom_scroll.grid_remove()
+                self.custom_fill_button.grid_remove()
+                self.custom_clear_button.grid_remove()
+            else:
+                self.custom_names_text.grid()
+                self.custom_scroll.grid()
+                self.custom_fill_button.grid()
+                self.custom_clear_button.grid()
         except (tk.TclError, AttributeError):
             pass
 
@@ -1972,6 +2235,10 @@ class App:
             hint = (
                 "页码补零：只把末尾 1–2 位数字补到 3 位"
                 "（p1→p001、p10→p010）；排序/手动调整只影响列表顺序。")
+        elif folder_name_on:
+            hint = (
+                "每张图都改名为所在文件夹的名字；同一文件夹有多张时"
+                "请启用 ③ 编号，否则会重名。")
         elif custom_on:
             lines = self._custom_name_lines()
             selected_count = len(self.selected)

@@ -304,6 +304,30 @@ class RenamePlanTests(TempDirTestCase):
         plan = core.plan_rename(photos, rule)
         self.assertEqual(plan[0].new_name, "12345_p001.jpg")
 
+    def test_folder_name_mode(self) -> None:
+        photos = self.photos("a.jpg")
+        rule = core.RenameRule(folder_name_on=True)
+        plan = core.plan_rename(photos, rule)
+        self.assertEqual(plan[0].new_name, f"{self.tmp.name}.jpg")
+
+    def test_folder_name_mode_with_numbering(self) -> None:
+        photos = self.photos("a.jpg", "b.jpg")
+        rule = core.RenameRule(
+            folder_name_on=True, number_on=True, pad_to=3)
+        plan = core.plan_rename(photos, rule)
+        self.assertEqual(
+            [item.new_name for item in plan],
+            [f"{self.tmp.name}_001.jpg", f"{self.tmp.name}_002.jpg"])
+
+    def test_folder_name_mode_wins_over_custom(self) -> None:
+        photos = self.photos("a.jpg")
+        rule = core.RenameRule(
+            folder_name_on=True, custom_on=True, custom_names=("x",),
+            replace_on=True, use_regex=True, find="(")
+        self.assertEqual(core.validate_rename_rule(rule), [])
+        plan = core.plan_rename(photos, rule)
+        self.assertEqual(plan[0].new_name, f"{self.tmp.name}.jpg")
+
     def test_plan_skips_unchanged(self) -> None:
         photos = self.photos("a.jpg")
         plan = core.plan_rename(photos, core.RenameRule())

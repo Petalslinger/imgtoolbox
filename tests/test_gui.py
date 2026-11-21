@@ -206,6 +206,21 @@ class GuiPreviewTests(unittest.TestCase):
         self.assertEqual(len(self.app.photos), 0)
         self.assertTrue(paths[0].exists())
 
+    def test_double_click_preview_opens_window(self) -> None:
+        self._add_photos("a.jpg")
+        self.app._show_preview(self.app.photos[0])
+        try:
+            assert self.app._preview_window is not None
+            self.assertTrue(self.app._preview_window.winfo_exists())
+            self.assertEqual(
+                self.app._preview_window.title(), "图片预览 - a.jpg")
+            self.assertIsNotNone(self.app._preview_image)
+            self.app._preview_window.withdraw()
+        finally:
+            self.app._close_preview()
+        self.assertIsNone(self.app._preview_window)
+        self.assertIsNone(self.app._preview_image)
+
     def test_invalid_rule_shows_error(self) -> None:
         self._add_photos("a.jpg")
         with mock.patch.object(gui.messagebox, "showerror") as showerror:
@@ -283,6 +298,48 @@ class GuiPreviewTests(unittest.TestCase):
         self.assertTrue(self.app.plan_errors)
         self.assertEqual(self.app.plan, [])
 
+    def test_folder_name_mode_preview(self) -> None:
+        self._add_photos("a.jpg")
+        self.app.folder_name_var.set(True)
+        self.app._on_folder_name_toggle()
+        self.app._refresh_all()
+        values = [
+            self.app.tree.item(row)["values"]
+            for row in self.app.tree.get_children()
+        ]
+        self.assertEqual(
+            [value[3] for value in values],
+            [f"{self.tmp.name}.jpg"])
+        self.assertIn(
+            self.tmp.name, self.app.tab_summary_vars["rename"].get())
+        self.assertEqual(
+            str(self.app.custom_check.cget("state")), "disabled")
+        self.assertEqual(
+            str(self.app.rename_replace_widgets[0].cget("state")),
+            "disabled")
+
+    def test_folder_name_mode_with_numbering(self) -> None:
+        self._add_photos("a.jpg", "b.jpg")
+        self.app.folder_name_var.set(True)
+        self.app._on_folder_name_toggle()
+        self.app.number_on_var.set(True)
+        self.app._refresh_all()
+        values = [
+            self.app.tree.item(row)["values"]
+            for row in self.app.tree.get_children()
+        ]
+        self.assertEqual(
+            [value[3] for value in values],
+            [f"{self.tmp.name}_001.jpg", f"{self.tmp.name}_002.jpg"])
+
+    def test_folder_name_and_custom_modes_are_exclusive(self) -> None:
+        self._add_photos("a.jpg")
+        self._set_custom_names("x")
+        self.app.folder_name_var.set(True)
+        self.app._on_folder_name_toggle()
+        self.assertFalse(self.app.custom_on_var.get())
+        self.assertFalse(self.app.page_pad_var.get())
+
     def test_page_pad_preview_and_mode_state(self) -> None:
         self._add_photos(
             "12345_p1.jpg", "12345_p2.jpg", "cover.jpg")
@@ -346,6 +403,26 @@ class GuiPreviewTests(unittest.TestCase):
         self.assertEqual(
             [value[3] for value in values],
             ["12345_p000.jpg", "12345_p001.jpg"])
+
+
+class PreviewPositionTests(unittest.TestCase):
+    def test_opens_below_and_right_of_pointer(self) -> None:
+        self.assertEqual(
+            gui.preview_position(100, 100, 400, 300, 1920, 1080, 12),
+            (112, 112))
+
+    def test_flips_near_right_and_bottom_edges(self) -> None:
+        self.assertEqual(
+            gui.preview_position(1900, 100, 400, 300, 1920, 1080, 12),
+            (1488, 112))
+        self.assertEqual(
+            gui.preview_position(100, 1000, 400, 300, 1920, 1080, 12),
+            (112, 688))
+
+    def test_clamps_oversized_window(self) -> None:
+        self.assertEqual(
+            gui.preview_position(10, 10, 3000, 2000, 1920, 1080, 12),
+            (0, 0))
 
 
 class HighDpiTests(unittest.TestCase):

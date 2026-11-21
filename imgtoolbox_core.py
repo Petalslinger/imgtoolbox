@@ -403,6 +403,9 @@ class RenameRule:
 
     名字里带 ``.jpg`` / ``.png`` 等图片后缀时视为完整文件名（连后缀
     一起替换）；不带后缀则沿用每张图自己的后缀。
+
+    ``folder_name_on`` 为真时改用每张图所在文件夹的名字作为新主名，
+    同样不执行 ① 查找替换；②③ 仍可叠加。
     """
 
     replace_on: bool = False
@@ -428,6 +431,10 @@ class RenameRule:
     # 页码补零：保留原页码，只把末尾 1–2 位数字补到 3 位
     # （12345_p1 → 12345_p001）；与自定义名称互斥，优先级更高。
     page_pad_on: bool = False
+
+    # 直接用图片所在文件夹的名字作为新主名；① 查找替换不参与，
+    # ② 加前缀与 ③ 编号仍可叠加。
+    folder_name_on: bool = False
 
 
 def _replace_literal_insensitive(name: str, find: str, repl: str) -> str:
@@ -566,8 +573,8 @@ def validate_rename_rule(rule: RenameRule) -> list[str]:
 
     errors: list[str] = []
 
-    if (not rule.custom_on and rule.replace_on
-            and rule.use_regex and rule.find):
+    if (not rule.custom_on and not rule.folder_name_on
+            and rule.replace_on and rule.use_regex and rule.find):
         flags = 0 if rule.case_sensitive else re.IGNORECASE
         try:
             re.compile(rule.find, flags)
@@ -584,7 +591,7 @@ def validate_rename_rule(rule: RenameRule) -> list[str]:
         if not 1 <= int(rule.pad_to) <= 12:
             errors.append("补零位数必须在 1–12 之间")
 
-    if rule.custom_on:
+    if rule.custom_on and not rule.folder_name_on:
         if not rule.custom_names:
             errors.append("已启用自定义重命名，但没有填写名称")
         elif any(not name.strip(" .") for name in rule.custom_names):
@@ -643,6 +650,12 @@ def plan_rename(
         missing_custom = False
         if rule.page_pad_on:
             new_name = pad_page_number(photo.path.stem) + photo.path.suffix
+        elif rule.folder_name_on:
+            base = _sanitize_component(
+                photo.path.parent.name or photo.path.stem)
+            new_name = (
+                _decorate_rename_base(base, index, total, rule)
+                + photo.path.suffix)
         elif rule.custom_on:
             built = custom_name_for(photo, index, total, rule)
             if built is None:
