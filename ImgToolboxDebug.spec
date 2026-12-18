@@ -1,10 +1,28 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+import sys
+from pathlib import Path
+
+_conda_bin = Path(sys.prefix) / "Library" / "bin"
+_dll_names = (
+    "tk86t.dll", "tcl86t.dll",
+    "liblzma.dll", "libbz2.dll", "libexpat.dll",
+    "ffi.dll", "ffi-8.dll",
+    "jpeg8.dll", "libtiff.dll", "tiff.dll", "libpng16.dll",
+    "openjp2.dll", "lcms2.dll", "zlib.dll",
+    "libwebp.dll", "libwebpdemux.dll", "libwebpmux.dll",
+    "avif.dll",
+)
+binaries = [
+    (str(_conda_bin / name), ".")
+    for name in _dll_names
+    if (_conda_bin / name).is_file()
+]
 
 a = Analysis(
     ['imgtoolbox.py'],
     pathex=[],
-    binaries=[],
+    binaries=binaries,
     datas=[],
     hiddenimports=[],
     hookspath=[],
