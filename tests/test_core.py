@@ -990,5 +990,67 @@ class FilenameValidationTests(TempDirTestCase):
         self.assertIsNone(core.validate_filename("照片_001.jpg"))
 
 
+class RealFormatTests(TempDirTestCase):
+    """格式判断要以文件里的真实编码为准，不能只看后缀。"""
+
+    def test_read_photo_records_real_format(self) -> None:
+        path = write_image(self.tmp / "a.png", image_format="PNG")
+        photo = core.read_photo(path)
+        self.assertEqual(photo.file_format, "png")
+        self.assertEqual(photo.image_format, "png")
+
+    def test_jpeg_content_with_png_suffix(self) -> None:
+        path = write_image(self.tmp / "a.png", image_format="JPEG")
+        photo = core.read_photo(path)
+        self.assertEqual(photo.file_format, "jpeg")
+        self.assertEqual(photo.image_format, "jpeg")
+
+    def test_resize_keeps_actual_format(self) -> None:
+        # PNG 转成 JPEG 但不改后缀后，再“改分辨率”不该把格式换回去
+        path = write_image(self.tmp / "a.png", image_format="PNG")
+        photo = core.read_photo(path)
+        spec = core.FormatSpec(format="jpeg", quality=92, change_ext=False)
+        plan = core.plan_format([photo], spec, in_place=True)
+        self.assertEqual(plan[0].status, core.STATUS_OK)
+        out = core.process_photo(
+            photo, plan[0].target, format_spec=spec,
+            in_place=True, overwrite=True)
+        with Image.open(out) as written:
+            self.assertEqual(written.format, "JPEG")
+
+        photo2 = core.read_photo(out)
+        rspec = core.ResizeSpec(mode="width", value="50", allow_upscale=True)
+        rplan = core.plan_resize([photo2], rspec, in_place=True)
+        out2 = core.process_photo(
+            photo2, rplan[0].target, resize_spec=rspec,
+            in_place=True, overwrite=True)
+        with Image.open(out2) as written:
+            self.assertEqual(written.format, "JPEG")
+            self.assertEqual(written.size, (50, 40))
+
+    def test_plan_resize_marks_upscale_reason(self) -> None:
+        photos = self.photos("a.jpg")
+        spec = core.ResizeSpec(
+            mode="width", value="4000", allow_upscale=False)
+        plan = core.plan_resize(photos, spec, in_place=True)
+        self.assertEqual(plan[0].status, core.STATUS_SKIP)
+        self.assertEqual(plan[0].reason, core.REASON_UPSCALE_BLOCKED)
+
+    def test_build_pdf_converts_png_content_in_jpg_file(self) -> None:
+        # 后缀是 .jpg、内容其实是 PNG：按真实编码转成 JPEG 嵌入
+        path = write_image(self.tmp / "a.jpg", image_format="PNG")
+        pdf = self.tmp / "out.pdf"
+        pages = core.build_pdf(
+            [path], pdf, uniform_width=True, jpeg_quality=90)
+        self.assertEqual(pages, 1)
+        self.assertIn(b"/DCTDecode", pdf.read_bytes())
+
+    def test_build_pdf_embeds_jpeg_as_is(self) -> None:
+        path = write_image(self.tmp / "a.jpg", image_format="JPEG")
+        pdf = self.tmp / "out.pdf"
+        core.build_pdf([path], pdf, uniform_width=True, jpeg_quality=90)
+        self.assertIn(b"/DCTDecode", pdf.read_bytes())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -34,6 +34,7 @@ python imgtoolbox.py
   递归时会自动跳过名为 `handled` 的子目录，避免把上次的成品当源图。
 - **勾选**决定本次处理哪些图片。点 `✓` 列、按空格，或用全选 / 全不选 / 反选。
 - **双击某一行**可打开图片预览窗口，显示文件名、原始尺寸和文件体积；
+  预览图在后台线程解码，大图也不会卡住界面；
   窗口默认出现在鼠标当前位置附近（靠右/下边缘时自动翻到另一侧），
   按 `Esc` 或点「关闭」收起，双击另一行会直接切换预览。
 - **顺序 = 导出顺序**：决定 PDF 页序和重新编号的顺序。
@@ -121,6 +122,8 @@ python imgtoolbox.py
 - **尺寸不变的文件会被跳过**，不会重新编码；因此“原位复写”不会无谓降低画质。
 - 需要重编码时使用 LANCZOS 重采样，保留 EXIF、ICC 色彩配置和 DPI，
   并按 EXIF 方向摆正。
+- **只改尺寸，不改编码**：以文件里真实的格式为准，不按后缀重新编码。
+  例如后缀是 `.jpg` 但内容其实是 PNG，缩放后仍然是 PNG。
 
 ## 分区三：转格式
 
@@ -146,6 +149,7 @@ python imgtoolbox.py
 - **默认把 PNG / WebP 统一转成 JPEG 再嵌入**：质量默认 92（可改 60–100），
   体积通常比无损写入小很多，但画质有损，透明区域会填白。
   JPEG 本身原样嵌入，不重新压缩。
+  判断依据是文件里**真实的编码**而不是后缀：后缀与内容不一致时按内容处理。
 - 取消勾选「PNG / WebP 统一转成 JPEG」后，PNG / WebP 会解码后用 Flate
   **无损**写入；体积可能比原文件大，WebP 尤其明显。
 - 支持把 WebP 写入 PDF（reportlab 经 Pillow 解码）。
@@ -196,6 +200,7 @@ python imgtoolbox.py
 | `imgtoolbox_core.py` | 纯逻辑：重命名规则、输出计划、缩放/转格式、原子写入、PDF |
 | `tests/test_core.py` | 核心逻辑单元测试（含原位覆盖与互换重命名） |
 | `tests/test_gui.py` | 界面冒烟测试（不启动 mainloop） |
+| `ImgToolbox*.spec` | PyInstaller 打包配置（单文件 / 目录 / 调试 / 管理员） |
 
 ## 测试
 
@@ -203,24 +208,56 @@ python imgtoolbox.py
 python -m unittest discover -s tests -v
 ```
 
-## 打包 exe（可选）
+## 打包 exe
+
+项目自带 PyInstaller 配置，已经处理了 Conda 环境把 Tk / Pillow / ctypes
+依赖 DLL 放在 `Library\bin` 的问题：
+
+| 配置文件 | 产物 |
+| --- | --- |
+| `ImgToolbox.spec` | `dist\ImgToolbox.exe`（单文件） |
+| `ImgToolboxOnedir.spec` | `dist\ImgToolboxOnedir\`（目录版，启动快） |
+| `ImgToolboxDebug.spec` | `dist\ImgToolboxDebug.exe`（带控制台，排错用） |
+| `ImgToolboxAdmin.spec` | `dist\ImgToolboxAdmin.exe`（管理员权限） |
+
+先安装 PyInstaller：
 
 ```bat
 python -m pip install --upgrade pyinstaller
-python -m PyInstaller --noconfirm --clean --windowed --onefile --name ImgToolbox imgtoolbox.py
 ```
 
-生成 `dist\ImgToolbox.exe`。如果命令行里的 `python` 不是项目环境，用完整路径，例如：
+打包（任选一种）：
+
+```bat
+:: 单文件，方便分发
+python -m PyInstaller --noconfirm --clean ImgToolbox.spec
+
+:: 目录版，启动更快，也不会每次解压到临时目录
+python -m PyInstaller --noconfirm --clean ImgToolboxOnedir.spec
+```
+
+如果命令行里的 `python` 不是项目环境，用完整路径，例如：
 
 ```bat
 "C:\Users\asus\anaconda3\envs\imgtoolbox-app-pyver\python.exe" -m PyInstaller ^
-  --noconfirm --clean --windowed --onefile --name ImgToolbox imgtoolbox.py
+  --noconfirm --clean ImgToolboxOnedir.spec
 ```
 
-- `--onefile` 方便分发但启动慢；想启动快可换成 `--onedir`，分发整个文件夹。
-- 首次打包或排查启动失败时，把 `--windowed` 换成 `--console` 看报错。
-- 未签名的 exe 可能触发 Windows SmartScreen；onefile 偶尔会被杀毒软件误报。
-- 提示 reportlab / PIL 缺失时，补 `--collect-all reportlab` 或 `--collect-all PIL`。
+产物：
+
+- 单文件：`dist\ImgToolbox.exe`
+- 目录版：`dist\ImgToolboxOnedir\ImgToolboxOnedir.exe`；
+  分发时压缩整个 `ImgToolboxOnedir` 文件夹，不能只拷 exe。
+
+注意事项：
+
+- **不要直接用 `--onefile imgtoolbox.py` 而不带 spec**：Conda 环境会漏掉
+  `tk86t.dll`、`tcl86t.dll`、`libwebp*.dll` 等依赖，启动时报 DLL 缺失。
+- 单文件启动慢，偶尔会被杀毒软件误报；日常分发更推荐目录版。
+- 启动失败时用 `ImgToolboxDebug.spec` 打包带控制台的版本，能看到报错。
+- 升级 Pillow / Tk 后如果提示新的 DLL 缺失，对照
+  `build\<名字>\warn-<名字>.txt`，把 DLL 名补进对应 spec 的 `_dll_names`。
+- 未签名的 exe 会触发 Windows SmartScreen 提示，这是正常的。
 
 ## 与网页版的差异
 

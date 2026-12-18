@@ -16,8 +16,10 @@ import os
 import queue
 import sys
 import threading
+import time
 import traceback
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, font as tkfont, messagebox, ttk
 import tkinter as tk
@@ -28,6 +30,7 @@ from imgtoolbox_core import (
     FORMAT_EXTENSIONS,
     FORMAT_LABELS,
     QUALITY_DEFAULT,
+    REASON_UPSCALE_BLOCKED,
     STATUS_SKIP,
     FormatSpec,
     ImageToolboxError,
@@ -99,6 +102,7 @@ FORMAT_CHOICES = {
 
 TAB_IDS = ("rename", "resize", "format", "pdf")
 
+
 TAB_HINTS = {
     "rename": "只改文件名，图片内容与格式不变",
     "resize": "只改尺寸，格式和文件名不变",
@@ -112,6 +116,33 @@ RUN_LABELS = {
     "format": "执行：转格式",
     "pdf": "合并为 PDF",
 }
+
+
+@dataclass(frozen=True)
+class FileUpdate:
+    """一次处理后文件的新状态；用来刷新文件池，不必重新读盘。"""
+
+    old_path: str
+    new_path: str
+    width: int | None = None
+    height: int | None = None
+    image_format: str | None = None
+
+
+class ProgressThrottle:
+    """按时间间隔合并进度事件，避免大批量时把界面刷爆。"""
+
+    def __init__(self, interval: float = 0.06) -> None:
+        self.interval = interval
+        self._last = 0.0
+
+    def should_emit(self, done: int, total: int) -> bool:
+        now = time.monotonic()
+        if done >= total or now - self._last >= self.interval:
+            self._last = now
+            return True
+        return False
+
 
 
 def enable_high_dpi_awareness() -> None:
@@ -237,6 +268,10 @@ class App:
 
         # 双击预览：复用同一个 Toplevel，避免开一堆窗口
         self._preview_window: tk.Toplevel | None = None
+        self._preview_token = 0
+        self._preview_request: tuple[int, Photo, int, int, int, int] | None = None
+        self._preview_decoding = False
+        self._preview_decoded_token = -1
         self._preview_image: ImageTk.PhotoImage | None = None
         self._preview_label: ttk.Label | None = None
         self._preview_info_var: tk.StringVar | None = None
@@ -387,7 +422,12 @@ class App:
                 self.root.after_cancel(self._refresh_job)
             except tk.TclError:
                 pass
-        self._refresh_job = self.root.after(delay, self._refresh_all)
+        self._refresh_job = self.root.after(delay, self._run_scheduled_refresh)
+
+    def _run_scheduled_refresh(self) -> None:
+        """定时器回调：执行完就把待执行标记清掉。"""
+        self._refresh_job = None
+        self._refresh_all()
 
     # ------------------------------------------------------------ 布局
 
@@ -1080,7 +1120,19 @@ class App:
             self.status_var.set("界面更新出错，详情见控制台")
         finally:
             if not self._closed:
-                self._poll_id = self.root.after(80, self._poll_events)
+                # 任务进行中快速刷新，空闲时放慢轮询，别让程序一直空转
+                interval = 80 if self.busy else 250
+                self._poll_id = self.root.after(interval, self._poll_events)
+
+    def _wake_poller(self) -> None:
+        """把事件轮询提速：预览或任务开始时立刻处理队列。"""
+        if self._closed or self._poll_id is None:
+            return
+        try:
+            self.root.after_cancel(self._poll_id)
+        except tk.TclError:
+            pass
+        self._poll_id = self.root.after(40, self._poll_events)
 
     def _handle_event(self, event: tuple) -> None:
         kind = event[0]
@@ -1100,6 +1152,10 @@ class App:
             self.status_var.set(text)
         elif kind == "job_done":
             self._on_job_done(event[1])
+        elif kind == "preview_ready":
+            self._on_preview_ready(event[1], event[2])
+        elif kind == "preview_error":
+            self._on_preview_error(event[1], event[2], event[3])
 
     # ------------------------------------------------------------ 扫描/合并
 
@@ -1312,6 +1368,7 @@ class App:
         screen_x: int | None = None,
         screen_y: int | None = None,
     ) -> None:
+        """请求预览：解码放到后台线程，大图也不会卡住界面。"""
         if screen_x is None or screen_y is None:
             screen_x = self.root.winfo_pointerx()
             screen_y = self.root.winfo_pointery()
@@ -1323,6 +1380,49 @@ class App:
             self._px(240),
             min(self._px(760),
                 self.root.winfo_screenheight() - self._px(140)))
+
+        self._preview_token += 1
+        token = self._preview_token
+        self._preview_request = (
+            token, photo, screen_x, screen_y, max_width, max_height)
+        self._wake_poller()
+        self._start_preview_decode(token, photo, max_width, max_height)
+
+    def _start_preview_decode(
+        self,
+        token: int,
+        photo: Photo,
+        max_width: int,
+        max_height: int,
+    ) -> None:
+        """同一时间只解码一张，连续双击时不会占太多内存。"""
+        if self._preview_decoding:
+            return
+        self._preview_decoding = True
+        threading.Thread(
+            target=self._preview_worker,
+            args=(token, photo, max_width, max_height),
+            daemon=True,
+        ).start()
+
+    def _maybe_start_next_decode(self) -> None:
+        """当前解码结束后，如果还有更新的请求就接着解码。"""
+        request = self._preview_request
+        if request is None or self._preview_decoding:
+            return
+        token, photo, _x, _y, max_width, max_height = request
+        if token == self._preview_decoded_token:
+            return
+        self._start_preview_decode(token, photo, max_width, max_height)
+
+    def _preview_worker(
+        self,
+        token: int,
+        photo: Photo,
+        max_width: int,
+        max_height: int,
+    ) -> None:
+        """后台线程里解码并缩略，结果交给主线程显示。"""
         try:
             with Image.open(photo.path) as source:
                 if source.format == "JPEG":
@@ -1337,12 +1437,43 @@ class App:
                         or "transparency" in image.info)
                     image = image.convert(
                         "RGBA" if has_alpha else "RGB")
-                preview = ImageTk.PhotoImage(image)
+                image.load()
         except (OSError, ValueError) as exc:
-            messagebox.showerror(
-                "无法预览", f"{photo.path.name}\n{exc}")
+            self.events.put(("preview_error", token, photo, str(exc)))
             return
+        self.events.put(("preview_ready", token, image))
 
+    def _on_preview_ready(self, token: int, image: Image.Image) -> None:
+        self._preview_decoding = False
+        self._preview_decoded_token = token
+        request = self._preview_request
+        if request is not None and request[0] == token:
+            _token, photo, screen_x, screen_y, _w, _h = request
+            try:
+                preview = ImageTk.PhotoImage(image)
+            except tk.TclError:
+                preview = None
+            if preview is not None:
+                self._present_preview(preview, photo, screen_x, screen_y)
+        self._maybe_start_next_decode()
+
+    def _on_preview_error(
+        self, token: int, photo: Photo, error: str
+    ) -> None:
+        self._preview_decoding = False
+        self._preview_decoded_token = token
+        request = self._preview_request
+        if request is not None and request[0] == token:
+            messagebox.showerror("无法预览", f"{photo.path.name}\n{error}")
+        self._maybe_start_next_decode()
+
+    def _present_preview(
+        self,
+        preview: ImageTk.PhotoImage,
+        photo: Photo,
+        screen_x: int,
+        screen_y: int,
+    ) -> None:
         alive = False
         if self._preview_window is not None:
             try:
@@ -1412,6 +1543,9 @@ class App:
         window = self._preview_window
         self._preview_window = None
         self._preview_image = None
+        # 作废还没显示的预览请求，避免关掉窗口后它又弹出来
+        self._preview_token += 1
+        self._preview_request = None
         if window is not None:
             try:
                 window.destroy()
@@ -1830,7 +1964,6 @@ class App:
         self.plan_errors = errors
 
     def _refresh_all(self) -> None:
-        self._refresh_job = None
         if self._building or self._closed:
             return
         self._update_dynamic_states()
@@ -2052,8 +2185,7 @@ class App:
                     1 for item in plan if item.status == STATUS_SKIP)
                 blocked = sum(
                     1 for item in plan
-                    if item.status == STATUS_SKIP
-                    and "禁止放大" in item.message)
+                    if item.reason == REASON_UPSCALE_BLOCKED)
                 text += f" 共 {len(selected)} 张：{changed} 张会改尺寸，"
                 text += f"{skipped} 张保持不变"
                 if blocked:
@@ -2444,6 +2576,7 @@ class App:
 
     def _start_job(self, tab: str, plan: list[PlanItem]) -> None:
         self._set_busy(True)
+        self._wake_poller()
         self.cancel_event = threading.Event()
         self.progress.configure(maximum=max(1, len(plan)), value=0)
         self.status_var.set(f"开始处理：0/{len(plan)}")
@@ -2489,13 +2622,20 @@ class App:
         overwrite: bool,
         cancel: threading.Event,
     ) -> None:
+        throttle = ProgressThrottle()
+
+        def report(done: int, total: int, item: PlanItem) -> None:
+            if not throttle.should_emit(done, total):
+                return
+            self.events.put((
+                "job_progress", done, total,
+                f"{done}/{total}  {item.photo.path.name}",
+            ))
+
         try:
             results = execute_rename(
                 plan, in_place, overwrite,
-                progress=lambda done, total, item: self.events.put((
-                    "job_progress", done, total,
-                    f"{done}/{total}  {item.photo.path.name}",
-                )),
+                progress=report,
                 should_stop=cancel.is_set,
             )
         except JobCancelled:
@@ -2519,7 +2659,10 @@ class App:
             }))
         else:
             updates = [
-                (str(result.item.photo.path), str(result.path))
+                FileUpdate(
+                    old_path=str(result.item.photo.path),
+                    new_path=str(result.path),
+                )
                 for result in results
                 if result.ok and result.path is not None
                 and str(result.path) != str(result.item.photo.path)
@@ -2551,10 +2694,15 @@ class App:
         for index, item in enumerate(plan):
             work.put((index, item))
 
+        throttle = ProgressThrottle()
+
         def report(item: PlanItem) -> None:
             with lock:
                 stats["completed"] += 1
                 done = stats["completed"]
+                emit = throttle.should_emit(done, total)
+            if not emit:
+                return
             self.events.put((
                 "job_progress", done, total,
                 f"{done}/{total}  {item.photo.path.name}",
@@ -2605,9 +2753,10 @@ class App:
                         with lock:
                             stats["success"] += 1
                         if in_place:
+                            update = self._build_file_update(
+                                tab, item, path, spec)
                             with lock:
-                                updates.append(
-                                    (str(item.photo.path), str(path)))
+                                updates.append(update)
                     report(item)
             except Exception as exc:                        # noqa: BLE001
                 with lock:
@@ -2746,30 +2895,70 @@ class App:
                 lines.append(f"……另有 {len(failures) - 8} 个")
             messagebox.showwarning("部分文件失败", "\n".join(lines))
 
-    def _apply_path_updates(self, updates: list[tuple[str, str]]) -> None:
-        """原位操作完成后，把文件池里的路径与尺寸更新为新文件。"""
+    def _apply_path_updates(self, updates: list[FileUpdate]) -> None:
+        """原位操作完成后更新文件池；用已知信息，不再重新读盘。"""
         mapping = {
-            path_key(old): Path(new) for old, new in updates
+            path_key(update.old_path): update for update in updates
         }
         if not mapping:
             return
         new_selected: set[str] = set()
         for index, photo in enumerate(self.photos):
             key = path_key(photo.path)
-            new_path = mapping.get(key)
+            update = mapping.get(key)
             was_selected = key in self.selected
-            if new_path is not None:
-                try:
-                    photo = read_photo(new_path)
-                except (OSError, ValueError):
-                    photo = Photo(
-                        path=new_path, width=0, height=0,
-                        taken=photo.taken, modified=photo.modified)
-                key = path_key(new_path)
+            if update is not None:
+                photo = self._updated_photo(photo, update)
+                key = path_key(photo.path)
             self.photos[index] = photo
             if was_selected:
                 new_selected.add(key)
         self.selected = new_selected
+
+    @staticmethod
+    def _updated_photo(photo: Photo, update: FileUpdate) -> Photo:
+        """按处理结果直接拼出新 Photo：尺寸和格式都已经知道。"""
+        new_path = Path(update.new_path)
+        try:
+            modified = datetime.fromtimestamp(new_path.stat().st_mtime)
+        except OSError:
+            modified = photo.modified
+        return Photo(
+            path=new_path,
+            width=(
+                update.width if update.width is not None else photo.width),
+            height=(
+                update.height if update.height is not None else photo.height),
+            taken=photo.taken,
+            modified=modified,
+            file_format=(
+                update.image_format
+                if update.image_format is not None
+                else photo.file_format
+            ),
+        )
+
+    @staticmethod
+    def _build_file_update(
+        tab: str,
+        item: PlanItem,
+        new_path: Path,
+        spec: ResizeSpec | FormatSpec,
+    ) -> FileUpdate:
+        """处理完一张图后记下新状态，省得回头再读一遍磁盘。"""
+        if tab == "resize":
+            size = item.target_size or (item.photo.width, item.photo.height)
+            image_format = item.photo.image_format
+        else:
+            size = (item.photo.width, item.photo.height)
+            image_format = getattr(spec, "format", item.photo.image_format)
+        return FileUpdate(
+            old_path=str(item.photo.path),
+            new_path=str(new_path),
+            width=size[0],
+            height=size[1],
+            image_format=image_format,
+        )
 
     # ------------------------------------------------------------ 忙碌/取消
 

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import shutil
 import sys
+import time
 import unittest
 import uuid
 from pathlib import Path
@@ -206,9 +207,20 @@ class GuiPreviewTests(unittest.TestCase):
         self.assertEqual(len(self.app.photos), 0)
         self.assertTrue(paths[0].exists())
 
+    def _wait_for_preview(self, timeout: float = 5.0) -> None:
+        """预览改成后台线程解码，这里等它出现在界面上。"""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.app._preview_window is not None:
+                return
+            self.root.update()
+            time.sleep(0.01)
+        self.fail("预览窗口没有在超时时间内出现")
+
     def test_double_click_preview_opens_window(self) -> None:
         self._add_photos("a.jpg")
         self.app._show_preview(self.app.photos[0])
+        self._wait_for_preview()
         try:
             assert self.app._preview_window is not None
             self.assertTrue(self.app._preview_window.winfo_exists())
@@ -220,6 +232,43 @@ class GuiPreviewTests(unittest.TestCase):
             self.app._close_preview()
         self.assertIsNone(self.app._preview_window)
         self.assertIsNone(self.app._preview_image)
+
+    def test_preview_ignores_stale_request(self) -> None:
+        # 连续双击两张图时，过期的那次解码结果要丢掉
+        self._add_photos("a.jpg", "b.jpg")
+        self.app._show_preview(self.app.photos[0])
+        self.app._show_preview(self.app.photos[1])
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            self.root.update()
+            window = self.app._preview_window
+            if window is not None and "b.jpg" in window.title():
+                break
+            time.sleep(0.01)
+        self.assertIsNotNone(self.app._preview_window)
+        self.assertIn("b.jpg", self.app._preview_window.title())
+        self.app._close_preview()
+
+    def test_apply_path_updates_does_not_read_disk(self) -> None:
+        # 原位处理完成后，文件池要直接用已知信息更新，不能再读一遍盘
+        paths = self._add_photos("a.jpg")
+        with mock.patch.object(
+                gui, "read_photo",
+                side_effect=AssertionError("不该再读盘")):
+            self.app._apply_path_updates([
+                gui.FileUpdate(
+                    old_path=str(paths[0]),
+                    new_path=str(paths[0]),
+                    width=320,
+                    height=240,
+                    image_format="png",
+                )
+            ])
+        updated = self.app.photos[0]
+        self.assertEqual(updated.width, 320)
+        self.assertEqual(updated.height, 240)
+        self.assertEqual(updated.image_format, "png")
+        self.assertEqual(updated.path, paths[0])
 
     def test_invalid_rule_shows_error(self) -> None:
         self._add_photos("a.jpg")
@@ -457,6 +506,14 @@ class HighDpiTests(unittest.TestCase):
                     pass
             else:
                 root.destroy()
+
+
+class ProgressThrottleTests(unittest.TestCase):
+    def test_throttle_merges_events_but_keeps_the_last(self) -> None:
+        throttle = gui.ProgressThrottle(interval=10.0)
+        self.assertTrue(throttle.should_emit(1, 100))
+        self.assertFalse(throttle.should_emit(2, 100))
+        self.assertTrue(throttle.should_emit(100, 100))
 
 
 if __name__ == "__main__":

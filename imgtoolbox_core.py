@@ -83,6 +83,9 @@ STATUS_CONFLICT = "conflict"
 STATUS_EXISTS = "exists"
 STATUS_SAME_SOURCE = "same_source"
 
+# 原因码：界面用它做判断，不要再靠 message 文案
+REASON_UPSCALE_BLOCKED = "upscale_blocked"
+
 STATUS_LABELS = {
     STATUS_OK: "可以执行",
     STATUS_SKIP: "无需处理",
@@ -114,6 +117,24 @@ def format_of_suffix(suffix: str) -> str:
     return "jpeg"
 
 
+def format_of_image_format(name: str | None) -> str:
+    """把 Pillow 的 ``Image.format`` 归一到 png / jpeg / webp。
+
+    读不出真实格式时返回空字符串，调用方应退回按后缀判断；JPEG 的
+    变体（MPO）同样按 jpeg 处理。
+    """
+    if not name:
+        return ""
+    lowered = name.lower()
+    if lowered == "png":
+        return "png"
+    if lowered == "webp":
+        return "webp"
+    if lowered in ("jpeg", "jpg", "mpo"):
+        return "jpeg"
+    return ""
+
+
 @dataclass(frozen=True)
 class Photo:
     path: Path
@@ -121,6 +142,9 @@ class Photo:
     height: int
     taken: datetime | None
     modified: datetime
+    # 文件里真实的编码格式（png / jpeg / webp）；读不到时为空，
+    # 由 image_format 按后缀兜底。
+    file_format: str = ""
 
     @property
     def size_label(self) -> str:
@@ -130,7 +154,8 @@ class Photo:
 
     @property
     def image_format(self) -> str:
-        return format_of_suffix(self.path.suffix)
+        """图片的真实格式；未知时按后缀推断。"""
+        return self.file_format or format_of_suffix(self.path.suffix)
 
 
 @dataclass
@@ -146,6 +171,8 @@ class PlanItem:
     page_size: tuple[float, float] | None = None
     page_index: int = 0
     changed: bool = True
+    # 机器可读的原因码；界面不要再靠 message 文案判断
+    reason: str = ""
 
     @property
     def ok(self) -> bool:
@@ -244,6 +271,7 @@ def read_photo(path: Path) -> Photo:
     try:
         with Image.open(path) as image:
             width, height = image.size
+            file_format = format_of_image_format(image.format)
             exif = _read_exif(image)
     except (OSError, ValueError, Image.DecompressionBombError):
         return Photo(path=path, width=0, height=0, taken=None, modified=modified)
@@ -261,7 +289,7 @@ def read_photo(path: Path) -> Photo:
 
     width, height = oriented_size(width, height, _orientation_from_exif(exif))
     return Photo(path=path, width=width, height=height,
-                 taken=taken, modified=modified)
+                 taken=taken, modified=modified, file_format=file_format)
 
 
 def collect_images(
@@ -864,10 +892,11 @@ def plan_resize(
             item.message = "图片无法读取或已损坏"
         elif result.unchanged:
             item.status = STATUS_SKIP
-            item.message = (
-                "目标比原图大，已按“禁止放大”保持原尺寸"
-                if result.blocked_by_upscale
-                else "尺寸不变，不会重新编码")
+            if result.blocked_by_upscale:
+                item.reason = REASON_UPSCALE_BLOCKED
+                item.message = "目标比原图大，已按“禁止放大”保持原尺寸"
+            else:
+                item.message = "尺寸不变，不会重新编码"
         items.append(item)
 
     _mark_duplicate_targets(items)
@@ -1218,10 +1247,12 @@ def process_photo(
                 image = image.resize(
                     target_size, Image.Resampling.LANCZOS)
 
+            # 只缩放时保持文件里真实的编码，不按后缀重新编码：
+            # “改分辨率”只改尺寸，格式不该变。
             final_format = (
                 format_spec.format
                 if format_spec is not None
-                else photo.image_format
+                else (format_of_image_format(raw.format) or photo.image_format)
             )
             quality = (
                 format_spec.quality
@@ -1457,23 +1488,28 @@ def build_pdf(
     except OSError as exc:
         raise ImageToolboxError(f"无法创建 PDF 所在目录：{exc}") from exc
 
-    entries: list[tuple[Path, int, int, int]] = []
+    entries: list[tuple[Path, int, int, int, str]] = []
     for path in paths:
         try:
             with Image.open(path) as image:
                 width, height = image.size
                 orientation = _orientation_from_exif(_read_exif(image))
+                # 按真实编码判断是不是 JPEG：后缀可能和内容对不上
+                file_format = (
+                    format_of_image_format(image.format)
+                    or format_of_suffix(path.suffix)
+                )
         except (OSError, ValueError, Image.DecompressionBombError):
             continue
         if width > 0 and height > 0:
-            entries.append((path, width, height, orientation))
+            entries.append((path, width, height, orientation, file_format))
 
     if not entries:
         raise ImageToolboxError("没有可用的图片，PDF 未生成")
 
     max_width_px = max(
         oriented_size(width, height, orientation)[0]
-        for _path, width, height, orientation in entries
+        for _path, width, height, orientation, _fmt in entries
     )
 
     temp = _temp_path_for(pdf_path)
@@ -1492,7 +1528,7 @@ def build_pdf(
         pages = 0
         buffers: list[BytesIO] = []
         try:
-            for path, width, height, orientation in entries:
+            for path, width, height, orientation, file_format in entries:
                 if should_stop is not None and should_stop():
                     raise JobCancelled()
                 display_width, display_height = oriented_size(
@@ -1508,7 +1544,7 @@ def build_pdf(
                 reader = None
                 convert_to_jpeg = (
                     jpeg_quality is not None
-                    and path.suffix.lower() not in (".jpg", ".jpeg"))
+                    and file_format != "jpeg")
                 if convert_to_jpeg:
                     reader, buffer, _img_w, _img_h = _jpeg_image_for_pdf(
                         path, jpeg_quality)
