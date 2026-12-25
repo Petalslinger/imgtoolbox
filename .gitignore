@@ -9,3 +9,6 @@ __pycache__/
 
 # 测试与临时文件
 .test-tmp/
+
+# IDE 本地文件
+.idea/deployment.xml
