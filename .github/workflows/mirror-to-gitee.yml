@@ -33,11 +33,17 @@ jobs:
           git config --global user.name  "github-actions[bot]"
           git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
+      # checkout 只会在本地建出被推送的那一个分支；先把全部分支取到
+      # refs/remotes/mirror/*，推送时才能覆盖 Gitee 上的所有分支。
+      # 这里刻意不用 --prune：源分支不全时会把 Gitee 上的分支误删。
+      - name: 取全部分支
+        run: git fetch --no-tags origin '+refs/heads/*:refs/remotes/mirror/*'
+
       - name: 推送全部分支与标签到 Gitee
         run: |
           git remote add gitee git@gitee.com:SetsuMu/imgtoolbox-pyapp.git
-          git push --force --prune gitee \
-            'refs/heads/*:refs/heads/*' \
+          git push --force gitee \
+            'refs/remotes/mirror/*:refs/heads/*' \
             'refs/tags/*:refs/tags/*'
 
       - name: 同步结果
