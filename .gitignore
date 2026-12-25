@@ -10,5 +10,5 @@ __pycache__/
 # 测试与临时文件
 .test-tmp/
 
-# IDE 本地文件
-.idea/deployment.xml
+# IDE 本地文件（.iml 里写死了本机解释器路径，克隆后必然 Invalid SDK）
+.idea/
