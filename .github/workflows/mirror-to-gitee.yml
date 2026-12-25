@@ -1,6 +1,7 @@
 name: 镜像到 Gitee
 
-# GitHub 是主仓，Gitee 是镜像。每次推 main 后自动把全部分支与标签同步到 Gitee。
+# GitHub 是主仓，Gitee 是镜像。每次推 main 后自动把全部分支与标签同步到 Gitee，
+# 并把 Gitee 的默认分支对齐到 main。
 #
 # 一次性准备（二选一）：
 #
@@ -13,6 +14,7 @@ name: 镜像到 Gitee
 #      2. 把对应私钥存进 Secrets，名字 GITEE_SSH_KEY。
 #
 # 两种都没配时，本工作流会直接报出该做什么，而不是抛一个 git 错误码。
+# 注意：只有令牌方式能调用 Gitee API 改默认分支；公钥方式会跳过这一步。
 
 on:
   push:
@@ -88,6 +90,26 @@ jobs:
           git push --force gitee \
             'refs/remotes/mirror/*:refs/heads/*' \
             'refs/tags/*:refs/tags/*'
+
+      # 把 Gitee 的默认分支对齐到 main。只有令牌方式能做这一步。
+      - name: 对齐 Gitee 默认分支
+        if: steps.auth.outputs.mode == 'token'
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: |
+          current=$(curl -sS \
+            "https://gitee.com/api/v5/repos/SetsuMu/imgtoolbox-pyapp?access_token=$GITEE_TOKEN" \
+            | sed -n 's/.*"default_branch":"\([^"]*\)".*/\1/p')
+          echo "Gitee 当前默认分支: ${current:-未知}"
+          if [ "$current" != "main" ]; then
+            curl -sS -X PATCH \
+              "https://gitee.com/api/v5/repos/SetsuMu/imgtoolbox-pyapp" \
+              -H "Content-Type: application/json" \
+              -d "{\"access_token\":\"$GITEE_TOKEN\",\"name\":\"imgtoolbox-pyapp\",\"path\":\"imgtoolbox-pyapp\",\"default_branch\":\"main\"}" \
+              | sed -n 's/.*"default_branch":"\([^"]*\)".*/已改为默认分支: \1/p'
+          else
+            echo "默认分支已是 main，无需修改"
+          fi
 
       - name: 同步结果
         run: |
