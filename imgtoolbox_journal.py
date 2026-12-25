@@ -323,14 +323,17 @@ class UndoStore:
                 return journal
         return None
 
-    def prune(self, keep: int = 10) -> int:
-        """只保留最近 keep 份（已撤销的先删），返回删除的数量。"""
+    def prune(self, keep: int = 3) -> int:
+        """只保留最近 keep 份日志，返回删除的数量。
+
+        每份日志都带着一份原文件备份，占用与批次大小成正比的磁盘空间，
+        所以要定期清。界面只会用到最近一次，留太多没有意义。
+        """
         journals = self.list_all()
         removed = 0
         for journal in journals[keep:]:
-            if journal.undone:
-                shutil.rmtree(journal.directory, ignore_errors=True)
-                removed += 1
+            shutil.rmtree(journal.directory, ignore_errors=True)
+            removed += 1
         return removed
 
 

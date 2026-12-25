@@ -2295,13 +2295,32 @@ class App:
             ):
                 widget.grid()
             if self.in_place_var.get():
-                self.output_hint_var.set(
-                    "原位复写不可撤销，执行前会确认一次；"
-                    "重命名只改文件名，缩放/转格式会覆盖源文件内容")
+                if self.undo_backup_var.get():
+                    hint = (
+                        "原位复写会覆盖源文件，执行前会确认一次；"
+                        "保留备份以便撤销（额外占用约 "
+                        f"{self._estimate_backup_size()}）")
+                else:
+                    hint = (
+                        "原位复写不可撤销，执行前会确认一次；"
+                        "重命名只改文件名，缩放/转格式会覆盖源文件内容")
+                self.output_hint_var.set(hint)
             else:
                 self.output_hint_var.set(
                     "另存副本不会修改源文件；文件夹留空 = 源目录下的 handled")
         self._update_dynamic_states()
+
+    def _estimate_backup_size(self) -> str:
+        """估算保留备份要额外占多少磁盘。"""
+        total = 0
+        for photo in self.photos:
+            if path_key(photo.path) not in self.selected:
+                continue
+            try:
+                total += photo.path.stat().st_size
+            except OSError:
+                pass
+        return format_size(total)
 
     def _update_dynamic_states(self) -> None:
         if self._building:
@@ -2615,7 +2634,9 @@ class App:
         # PDF 与另存副本不动源文件，不需要日志。
         journal = None
         if tab != "pdf" and bool(self.in_place_var.get()):
-            journal = UndoStore().create(label=JOB_LABELS.get(tab, "处理"))
+            store = UndoStore()
+            store.prune()
+            journal = store.create(label=JOB_LABELS.get(tab, "处理"))
             self._undo_journal = journal
 
         if tab == "rename":
