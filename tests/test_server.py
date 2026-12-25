@@ -133,6 +133,17 @@ class ServerTestCase(unittest.TestCase):
         self.assertIn("charset=utf-8", headers["Content-Type"])
         self.assertIn(b"script", body.lower())
 
+    def test_missing_file_returns_404_without_crashing(self) -> None:
+        # 回归：send_error 的中文原因短语会抛 UnicodeEncodeError，
+        # 整个连接被打断，浏览器只看到"连接被重置"。
+        status, raw, _headers = self._request("/nope.png")
+        self.assertEqual(status, 404)
+        self.assertIn(b"404", raw[:400])
+
+    def test_favicon_returns_no_content(self) -> None:
+        status, _raw, _headers = self._request("/favicon.ico")
+        self.assertEqual(status, 204)
+
     def test_upload_rejects_empty_body(self) -> None:
         status, raw, _headers = self._request(
             "/api/upload?name=a.jpg", b"", "POST")

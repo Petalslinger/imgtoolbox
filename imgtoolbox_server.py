@@ -512,6 +512,22 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: Any) -> None:
         return
 
+    def send_error(
+        self,
+        code: int,
+        message: str | None = None,
+        explain: str | None = None,
+    ) -> None:
+        """HTTP 状态行只能放 latin-1 字符。
+
+        BaseHTTPRequestHandler 默认会把 message 原样编码，中文会抛
+        UnicodeEncodeError 并打断连接。这里先把编不进去的字符替换掉。
+        """
+        if message:
+            message = message.encode(
+                "latin-1", "replace").decode("latin-1")
+        super().send_error(code, message, explain)
+
     # 工具
 
     @property
@@ -658,12 +674,18 @@ class Handler(BaseHTTPRequestHandler):
         try:
             target.relative_to(root)
         except ValueError:
-            self.send_error(403, "非法路径")
+            self.send_error(403, "Forbidden")
             return
         if target.is_dir():
             target = target / "index.html"
         if not target.is_file():
-            self.send_error(404, "找不到文件")
+            if rel.lower() == "favicon.ico":
+                # 浏览器一定会要 favicon，别为它刷一条 404
+                self.send_response(204)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_error(404, "Not Found")
             return
         ctype = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
         if ctype.startswith("text/") or ctype in (
