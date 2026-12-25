@@ -1,0 +1,45 @@
+name: 镜像到 Gitee
+
+# GitHub 是主仓，Gitee 是镜像。每次推 main（含合并与标签）后自动同步一次，
+# 让国内用户从 Gitee 拉取时拿到同一份代码。
+#
+# 一次性准备：
+#   1. 在 Gitee 仓库「管理 → 部署公钥」添加一个只读部署密钥；
+#   2. 把对应私钥存进本仓库的 GitHub Secrets，名字必须是 GITEE_SSH_KEY；
+#   3. 在 Actions 里启用本工作流（首次推送后需手动点一下 Enable）。
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 配置 Gitee SSH
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "${{ secrets.GITEE_SSH_KEY }}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -t ed25519,rsa gitee.com >> ~/.ssh/known_hosts
+          git config --global user.name  "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: 推送全部分支与标签到 Gitee
+        run: |
+          git remote add gitee git@gitee.com:SetsuMu/imgtoolbox-pyapp.git
+          git push --force --prune gitee \
+            'refs/heads/*:refs/heads/*' \
+            'refs/tags/*:refs/tags/*'
+
+      - name: 同步结果
+        run: |
+          git ls-remote --heads gitee

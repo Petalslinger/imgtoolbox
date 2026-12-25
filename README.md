@@ -228,6 +228,28 @@ python imgtoolbox_web.py --port 8788 --no-browser
 node web/tests/backend-check.js http://127.0.0.1:8788
 ```
 
+## 仓库与镜像
+
+GitHub 是主仓，Gitee 是镜像，两者内容完全一致。
+
+| 仓库 | 地址 | 角色 |
+| --- | --- | --- |
+| GitHub | `github.com/Petalslinger/imgtoolbox` | **主仓**：所有推送先到这里 |
+| Gitee | `gitee.com/SetsuMu/imgtoolbox-pyapp` | **镜像**：由 GitHub Actions 自动同步 |
+
+分支：
+
+| 分支 | 内容 |
+| --- | --- |
+| `main` | 全部代码（网页版 + 桌面版 + 合并实现），默认分支 |
+| `master` | 与 `main` 同一提交的别名，保留旧链接可用 |
+| `gitee` | 合并前的 Gitee 状态留档 |
+| `web` | 合并前的纯前端状态留档 |
+
+镜像由 `.github/workflows/mirror-to-gitee.yml` 完成：推到 `main` 后自动
+把全部分支与标签同步到 Gitee。需要先在 Gitee 仓库添加只读部署公钥，
+并把私钥存进 GitHub Secrets（名字 `GITEE_SSH_KEY`）。
+
 ## 合并形态（网页前端 + Python 内核）
 
 ```bat
