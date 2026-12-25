@@ -228,6 +228,13 @@ python imgtoolbox_web.py --port 8788 --no-browser
 node web/tests/backend-check.js http://127.0.0.1:8788
 ```
 
+## 功能分支
+
+待办的八条功能线各自独立成支（`feature/undo`、`feature/scan`、`feature/ocr`、
+`feature/pipeline`、`feature/web-rename-rules`、`feature/desktop-mode`、
+`feature/dist`、`feature/spec-vectors`），范围、依赖、合并顺序见
+[`docs/BRANCHES.md`](docs/BRANCHES.md)。
+
 ## 仓库与镜像
 
 GitHub 是主仓，Gitee 是镜像，两者内容完全一致。
