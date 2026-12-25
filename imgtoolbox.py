@@ -26,6 +26,7 @@ import tkinter as tk
 
 from PIL import Image, ImageOps, ImageTk
 
+from imgtoolbox_journal import UndoStore, format_size, undo_journal
 from imgtoolbox_core import (
     FORMAT_EXTENSIONS,
     FORMAT_LABELS,
@@ -115,6 +116,12 @@ RUN_LABELS = {
     "resize": "执行：改分辨率",
     "format": "执行：转格式",
     "pdf": "合并为 PDF",
+}
+
+JOB_LABELS = {
+    "rename": "批量重命名",
+    "resize": "改分辨率",
+    "format": "转格式",
 }
 
 
@@ -276,6 +283,9 @@ class App:
         self._preview_label: ttk.Label | None = None
         self._preview_info_var: tk.StringVar | None = None
 
+        # 最近一次可撤销的操作（原地处理产生）
+        self._undo_journal = None
+
         # 手动排序：进入前记录自动排序方式，供“还原排序”恢复
         self._auto_sort_mode = "name"
         self._auto_sort_order = "asc"
@@ -346,6 +356,8 @@ class App:
         self.in_place_var = tk.BooleanVar(value=True)
         self.out_dir_var = tk.StringVar(value="")
         self.overwrite_var = tk.BooleanVar(value=False)
+        # 撤销：原地处理前是否备份原文件（关掉就只能撤销改名）
+        self.undo_backup_var = tk.BooleanVar(value=True)
         self.output_hint_var = tk.StringVar(value="")
 
         # 分区一：重命名
@@ -1090,18 +1102,30 @@ class App:
             variable=self.overwrite_var)
         self.overwrite_check.grid(row=0, column=6, sticky="w")
 
+        self.undo_backup_check = ttk.Checkbutton(
+            self.output_frame, text="保留备份以便撤销",
+            variable=self.undo_backup_var)
+        self.undo_backup_check.grid(
+            row=0, column=7, sticky="w", padx=(self._px(12), 0))
+
+        self.undo_button = ttk.Button(
+            self.output_frame, text="撤销上次操作",
+            command=self.undo_last, state="disabled")
+        self.undo_button.grid(
+            row=0, column=8, sticky="w", padx=(self._px(8), 0))
+
         ttk.Label(
             self.output_frame,
             textvariable=self.output_hint_var,
             foreground="#777",
-        ).grid(row=1, column=0, columnspan=7, sticky="w",
+        ).grid(row=1, column=0, columnspan=9, sticky="w",
                pady=(self._px(4), 0))
 
         self._busy_widgets.extend([
             self.in_place_radio, self.copy_radio,
             self.out_dir_entry, self.browse_out_button,
-            self.overwrite_check, self.preview_button,
-            self.execute_button,
+            self.overwrite_check, self.undo_backup_check,
+            self.preview_button, self.execute_button,
         ])
 
     # ------------------------------------------------------------ 事件循环
@@ -1152,6 +1176,8 @@ class App:
             self.status_var.set(text)
         elif kind == "job_done":
             self._on_job_done(event[1])
+        elif kind == "undo_done":
+            self._on_undo_done(event[1])
         elif kind == "preview_ready":
             self._on_preview_ready(event[1], event[2])
         elif kind == "preview_error":
@@ -2437,7 +2463,11 @@ class App:
                 state="disabled" if busy or not self.photos else "normal")
             self.preview_button.configure(
                 state="disabled" if busy or not self.photos else "normal")
-        except tk.TclError:
+            journal = self._undo_journal
+            undoable = bool(journal is not None and journal.entries)
+            self.undo_button.configure(
+                state="disabled" if busy or not undoable else "normal")
+        except (tk.TclError, AttributeError):
             pass
 
     # ------------------------------------------------------------ 预览/执行
@@ -2581,12 +2611,20 @@ class App:
         self.progress.configure(maximum=max(1, len(plan)), value=0)
         self.status_var.set(f"开始处理：0/{len(plan)}")
 
+        # 原地处理会改磁盘上的文件：先立一份事务日志，事后可撤销。
+        # PDF 与另存副本不动源文件，不需要日志。
+        journal = None
+        if tab != "pdf" and bool(self.in_place_var.get()):
+            journal = UndoStore().create(label=JOB_LABELS.get(tab, "处理"))
+            self._undo_journal = journal
+
         if tab == "rename":
             in_place = bool(self.in_place_var.get())
             overwrite = bool(self.overwrite_var.get())
             threading.Thread(
                 target=self._rename_worker,
-                args=(list(plan), in_place, overwrite, self.cancel_event),
+                args=(list(plan), in_place, overwrite, self.cancel_event,
+                      journal),
                 daemon=True,
             ).start()
         elif tab == "pdf":
@@ -2611,7 +2649,8 @@ class App:
                 args=(tab, list(plan), spec,
                       bool(self.in_place_var.get()),
                       bool(self.overwrite_var.get()),
-                      self.cancel_event),
+                      self.cancel_event,
+                      journal, bool(self.undo_backup_var.get())),
                 daemon=True,
             ).start()
 
@@ -2621,6 +2660,7 @@ class App:
         in_place: bool,
         overwrite: bool,
         cancel: threading.Event,
+        journal=None,
     ) -> None:
         throttle = ProgressThrottle()
 
@@ -2637,6 +2677,7 @@ class App:
                 plan, in_place, overwrite,
                 progress=report,
                 should_stop=cancel.is_set,
+                journal=journal,
             )
         except JobCancelled:
             self.events.put(("job_done", {
@@ -2667,6 +2708,8 @@ class App:
                 if result.ok and result.path is not None
                 and str(result.path) != str(result.item.photo.path)
             ]
+            if journal is not None and journal.entries:
+                journal.save()
             self.events.put(("job_done", {
                 "tab": "rename",
                 "in_place": in_place,
@@ -2684,6 +2727,8 @@ class App:
         in_place: bool,
         overwrite: bool,
         cancel: threading.Event,
+        journal=None,
+        backup: bool = True,
     ) -> None:
         total = len(plan)
         lock = threading.Lock()
@@ -2736,13 +2781,17 @@ class App:
                                 item.photo, item.target,
                                 resize_spec=spec,
                                 in_place=in_place,
-                                overwrite=overwrite)
+                                overwrite=overwrite,
+                                journal=journal,
+                                backup=backup)
                         else:
                             path = process_photo(
                                 item.photo, item.target,
                                 format_spec=spec,
                                 in_place=in_place,
-                                overwrite=overwrite)
+                                overwrite=overwrite,
+                                journal=journal,
+                                backup=backup)
                     except Exception as exc:                # noqa: BLE001
                         with lock:
                             failures.append({
@@ -2776,6 +2825,8 @@ class App:
         for thread in workers:
             thread.join()
 
+        if journal is not None and journal.entries:
+            journal.save()
         self.events.put(("job_done", {
             "tab": tab,
             "in_place": in_place,
@@ -2882,6 +2933,10 @@ class App:
                     else "（已原位复写）")
             self.status_var.set(text)
 
+        journal = self._undo_journal
+        if journal is not None and journal.entries:
+            self.status_var.set(self.status_var.get() + "（可撤销）")
+
         self.plan = None
         self._apply_sort()
         self._refresh_all()
@@ -2959,6 +3014,97 @@ class App:
             height=size[1],
             image_format=image_format,
         )
+
+    # ------------------------------------------------------------ 撤销
+
+    def undo_last(self) -> None:
+        """撤销上一次原地处理。"""
+        if self.busy:
+            return
+        journal = self._undo_journal
+        if journal is None or not journal.entries:
+            self.status_var.set("没有可撤销的操作")
+            return
+
+        size = journal.backup_size()
+        lines = [
+            f"将撤销：{journal.summary()}",
+            f"把 {len(journal.entries)} 个文件还原到执行前的状态。",
+        ]
+        if size:
+            lines.append(f"本次备份占用 {format_size(size)}。")
+        if not messagebox.askyesno("确认撤销", "\n".join(lines)):
+            return
+
+        self._set_busy(True)
+        self._wake_poller()
+        self.status_var.set("正在撤销…")
+        threading.Thread(
+            target=self._undo_worker, args=(journal,), daemon=True).start()
+
+    def _undo_worker(self, journal) -> None:
+        try:
+            result = undo_journal(journal)
+        except Exception as exc:                            # noqa: BLE001
+            self.events.put((
+                "undo_done", {"error": str(exc), "entries": []}))
+            return
+        self.events.put(("undo_done", {
+            "result": result,
+            "entries": list(journal.entries),
+        }))
+
+    def _on_undo_done(self, payload: dict) -> None:
+        self._set_busy(False)
+        result = payload.get("result")
+        if result is None:
+            messagebox.showerror("撤销失败", str(payload.get("error", "")))
+            self.status_var.set("撤销失败")
+            self._update_dynamic_states()
+            return
+
+        self._apply_undo(payload.get("entries") or [])
+        text = result.summary()
+        if result.skipped:
+            text += "；" + "；".join(result.skipped[:3])
+        self.status_var.set("已撤销：" + text)
+        if result.errors:
+            messagebox.showwarning(
+                "部分文件未能撤销", "\n".join(result.errors[:8]))
+        else:
+            # 全部还原成功，这笔日志不能再用
+            self._undo_journal = None
+        self._refresh_all()
+
+    def _apply_undo(self, entries: list) -> None:
+        """把文件池里的路径与尺寸还原回操作前。"""
+        mapping = {
+            path_key(entry.target): entry for entry in entries
+        }
+        new_selected: set[str] = set()
+        for index, photo in enumerate(self.photos):
+            key = path_key(photo.path)
+            entry = mapping.get(key)
+            was_selected = key in self.selected
+            if entry is not None:
+                try:
+                    modified = datetime.fromtimestamp(
+                        Path(entry.source).stat().st_mtime)
+                except OSError:
+                    modified = photo.modified
+                photo = Photo(
+                    path=Path(entry.source),
+                    width=entry.width or photo.width,
+                    height=entry.height or photo.height,
+                    taken=photo.taken,
+                    modified=modified,
+                    file_format=entry.image_format or photo.file_format,
+                )
+                key = path_key(photo.path)
+            self.photos[index] = photo
+            if was_selected:
+                new_selected.add(key)
+        self.selected = new_selected
 
     # ------------------------------------------------------------ 忙碌/取消
 
