@@ -25,6 +25,51 @@ window.ITB = window.ITB || {};
     return s;
   }
 
+  /**
+   * 本地 Python 服务可用时，图片处理改由内核完成。
+   * 返回 null 表示不在后端模式，继续走原来的纯前端路径。
+   * 后端路径额外提供：④ 重命名规则、EXIF/ICC 透传、
+   * JPEG 原样直通入 PDF、PNG/WebP 无损写入。
+   */
+  function backendRun(id, onProgress, isCancelled) {
+    if (!ITB.backend || !ITB.backend.available()) return null;
+
+    var selected = ITB.selectedFiles();
+
+    if (id === 'shell') {
+      return ITB.backend.runSection(
+        'shell', selected, section('shell').params(), {},
+        onProgress, isCancelled);
+    }
+    if (id === 'resize') {
+      return ITB.backend.runSection(
+        'resize', selected, section('resize').params(), {},
+        onProgress, isCancelled);
+    }
+    if (id === 'format') {
+      var p = section('format').params();
+      return ITB.backend.runSection(
+        'format', selected,
+        {
+          format: p.format,
+          quality: p.quality,
+          changeExt: !section('format').els.keepExt.checked
+        },
+        {}, onProgress, isCancelled);
+    }
+    if (id === 'pdf') {
+      return ITB.backend.runSection(
+        'pdf', selected, {},
+        {
+          name: section('pdf').outName(),
+          uniformWidth: section('pdf').uniformOn(),
+          jpegQualityPercent: 95
+        },
+        onProgress, isCancelled);
+    }
+    return null;
+  }
+
   /* ============================================================
      一、三种 ZIP 输出
      ============================================================ */
@@ -118,6 +163,9 @@ window.ITB = window.ITB || {};
 
   /** 分区一：只重命名 */
   function runShellAndZip(onProgress, isCancelled) {
+    var viaBackend = backendRun('shell', onProgress, isCancelled);
+    if (viaBackend) return viaBackend;
+
     var plan = section('shell').plan();
     var selected = ITB.selectedFiles();
 
@@ -133,6 +181,9 @@ window.ITB = window.ITB || {};
 
   /** 分区二：只改分辨率 */
   function runResizeToZip(onProgress, isCancelled) {
+    var viaBackend = backendRun('resize', onProgress, isCancelled);
+    if (viaBackend) return viaBackend;
+
     var selected = ITB.selectedFiles();
     var p = section('resize').params();
 
@@ -148,6 +199,9 @@ window.ITB = window.ITB || {};
 
   /** 分区三：只转格式 */
   function runConvertToZip(onProgress, isCancelled) {
+    var viaBackend = backendRun('format', onProgress, isCancelled);
+    if (viaBackend) return viaBackend;
+
     var selected = ITB.selectedFiles();
     var p = section('format').params();
     var changeExt = section('format').els.keepExt.checked;
@@ -171,6 +225,9 @@ window.ITB = window.ITB || {};
      ============================================================ */
 
   function runPdf(onProgress, isCancelled) {
+    var viaBackend = backendRun('pdf', onProgress, isCancelled);
+    if (viaBackend) return viaBackend;
+
     checkModules();
 
     var selected = ITB.selectedFiles();

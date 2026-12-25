@@ -1,11 +1,18 @@
-# ImgToolbox（Windows 桌面版）
+# ImgToolbox
 
-把浏览器版 `imgtoolbox` 的四个独立分区搬到桌面：**批量重命名、改分辨率、转格式、导出 PDF**。
-界面用标准库 tkinter，图像处理用 Pillow，PDF 用 reportlab。
+批量重命名、改分辨率、转格式、导出 PDF —— 一个仓库，两种界面，共用一套 Python 内核。
 
-与网页版最大的区别是**可以直接写回磁盘**：前三个分区既可以选择
-「原位复写」直接修改源文件，也可以「另存到文件夹」保留原图。
-原位复写执行前会统一确认一次，**不做备份，也不可撤销**。
+| 形态 | 启动方式 | 能拿到什么 |
+| --- | --- | --- |
+| **桌面版** | `python imgtoolbox.py` 或打包成 exe | tkinter 界面；**可原位复写**；完整 ①–④ 重命名规则；EXIF/ICC 透传 |
+| **网页版**（纯前端） | 双击 `web/index.html` | **零依赖、免安装、跨平台**；现代界面与拖拽排序；输出 ZIP / PDF |
+| **合并形态** | `python imgtoolbox_web.py` | 网页版的界面 **+** Python 内核的处理能力，同一套规则语义 |
+
+两种界面共用 `imgtoolbox_core.py`：**计划与执行分离**（`plan_*` 是纯函数，
+UI 只是计划的渲染器），写盘一律先写同目录临时文件再 `os.replace` 原子替换。
+
+- 网页版的完整说明见 [`web/README.md`](web/README.md)。
+- 下面各节是桌面版的细节；合并形态的界面与之相同，处理由内核完成。
 
 ## 运行
 
@@ -196,10 +203,16 @@ python imgtoolbox.py
 
 | 文件 | 作用 |
 | --- | --- |
-| `imgtoolbox.py` | 界面、文件池、后台任务调度、四个分区的预览与执行 |
-| `imgtoolbox_core.py` | 纯逻辑：重命名规则、输出计划、缩放/转格式、原子写入、PDF |
+| `imgtoolbox.py` | 桌面版界面：文件池、后台任务调度、四个分区的预览与执行 |
+| `imgtoolbox_core.py` | **共享内核**：重命名规则、输出计划、缩放/转格式、原子写入、PDF |
+| `imgtoolbox_server.py` | 本地处理服务：把内核开放给网页前端（上传 / 计划 / 执行 / 下载） |
+| `imgtoolbox_web.py` | 启动器：起本地服务并打开浏览器，即「网页前端 + Python 内核」 |
+| `web/` | 网页版（纯前端，零依赖）：`index.html` + `js/` + `css/` + `selftest.html` |
+| `web/js/backend.js` | 前端与本地服务的适配层；探测不到服务时自动退回纯前端路径 |
+| `web/tests/backend-check.js` | 不开浏览器验证「前端适配层 ↔ Python 后端」的契约 |
 | `tests/test_core.py` | 核心逻辑单元测试（含原位覆盖与互换重命名） |
 | `tests/test_gui.py` | 界面冒烟测试（不启动 mainloop） |
+| `tests/test_server.py` | 本地服务端到端测试（四个分区各跑一遍真实产物） |
 | `ImgToolbox*.spec` | PyInstaller 打包配置（单文件 / 目录 / 调试 / 管理员） |
 
 ## 测试
@@ -207,6 +220,32 @@ python imgtoolbox.py
 ```bat
 python -m unittest discover -s tests -v
 ```
+
+网页前端与本地服务的契约可以不开浏览器验证（需要 Node）：
+
+```bat
+python imgtoolbox_web.py --port 8788 --no-browser
+node web/tests/backend-check.js http://127.0.0.1:8788
+```
+
+## 合并形态（网页前端 + Python 内核）
+
+```bat
+python imgtoolbox_web.py
+```
+
+会启动一个只监听 `127.0.0.1` 的本地服务并打开浏览器。页面探测到服务后，
+图片处理自动交给 Python 内核：选中的图片逐个上传到服务端的临时目录，
+由 `imgtoolbox_core` 出计划并执行，结果打包成 ZIP 或 PDF 下载。
+
+这样网页前端就拿到了纯前端做不到的能力：④ 重命名规则、EXIF/ICC 透传、
+JPEG 原样直通入 PDF、PNG/WebP 无损写入。
+
+- 界面、排序、预览、拖拽等交互仍由网页版负责，`web/js/exporter.js` 里
+  只多了一个分支，返回结构与纯前端路径完全一致。
+- 直接双击 `web/index.html` 时探测失败，自动走原来的纯前端路径，不需要任何配置。
+- 浏览器拿不到本地路径，因此这一形态**不做原地复写**；需要原位写回磁盘
+  请用桌面版，或等下一步的桌面模式（本地路径映射）。
 
 ## 打包 exe
 
