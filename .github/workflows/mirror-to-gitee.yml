@@ -1,12 +1,18 @@
 name: 镜像到 Gitee
 
-# GitHub 是主仓，Gitee 是镜像。每次推 main（含合并与标签）后自动同步一次，
-# 让国内用户从 Gitee 拉取时拿到同一份代码。
+# GitHub 是主仓，Gitee 是镜像。每次推 main 后自动把全部分支与标签同步到 Gitee。
 #
-# 一次性准备：
-#   1. 在 Gitee 仓库「管理 → 部署公钥」添加一个只读部署密钥；
-#   2. 把对应私钥存进本仓库的 GitHub Secrets，名字必须是 GITEE_SSH_KEY；
-#   3. 在 Actions 里启用本工作流（首次推送后需手动点一下 Enable）。
+# 一次性准备（二选一）：
+#
+#   A. 访问令牌（最省事）
+#      1. 在 Gitee「设置 → 私人令牌」生成一个令牌，勾选 projects 权限；
+#      2. 存进本仓库 Settings → Secrets and variables → Actions，名字 GITEE_TOKEN。
+#
+#   B. 只读部署公钥（更安全）
+#      1. 在 Gitee 仓库「管理 → 部署公钥」添加一个只读公钥；
+#      2. 把对应私钥存进 Secrets，名字 GITEE_SSH_KEY。
+#
+# 两种都没配时，本工作流会直接报出该做什么，而不是抛一个 git 错误码。
 
 on:
   push:
@@ -20,28 +26,65 @@ jobs:
   mirror:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
-      - name: 配置 Gitee SSH
+      - name: 选择认证方式
+        id: auth
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          GITEE_SSH_KEY: ${{ secrets.GITEE_SSH_KEY }}
+        run: |
+          if [ -n "$GITEE_TOKEN" ]; then
+            echo "mode=token" >> "$GITHUB_OUTPUT"
+            echo "使用访问令牌方式"
+          elif [ -n "$GITEE_SSH_KEY" ]; then
+            echo "mode=ssh" >> "$GITHUB_OUTPUT"
+            echo "使用部署公钥方式"
+          else
+            echo "::error::没有可用的 Gitee 凭据。请在 Settings → Secrets and variables → Actions 里添加 GITEE_TOKEN（访问令牌）或 GITEE_SSH_KEY（部署私钥）之一。"
+            exit 1
+          fi
+
+      - name: 配置访问令牌
+        if: steps.auth.outputs.mode == 'token'
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          GITEE_USER: ${{ vars.GITEE_USER }}
+        run: |
+          user="${GITEE_USER:-SetsuMu}"
+          printf 'https://%s:%s@gitee.com\n' "$user" "$GITEE_TOKEN" > ~/.git-credentials
+          chmod 600 ~/.git-credentials
+          git config --global credential.helper 'store --file ~/.git-credentials'
+          git remote add gitee https://gitee.com/SetsuMu/imgtoolbox-pyapp.git
+
+      - name: 配置部署公钥
+        if: steps.auth.outputs.mode == 'ssh'
+        env:
+          GITEE_SSH_KEY: ${{ secrets.GITEE_SSH_KEY }}
         run: |
           mkdir -p ~/.ssh
-          printf '%s\n' "${{ secrets.GITEE_SSH_KEY }}" > ~/.ssh/id_ed25519
+          printf '%s\n' "$GITEE_SSH_KEY" > ~/.ssh/id_ed25519
           chmod 600 ~/.ssh/id_ed25519
           ssh-keyscan -t ed25519,rsa gitee.com >> ~/.ssh/known_hosts
+          git remote add gitee git@gitee.com:SetsuMu/imgtoolbox-pyapp.git
+
+      - name: 配置身份
+        run: |
           git config --global user.name  "github-actions[bot]"
           git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config --global core.sshCommand "ssh -o StrictHostKeyChecking=accept-new"
+          echo "GIT_TERMINAL_PROMPT=0" >> "$GITHUB_ENV"
 
-      # checkout 只会在本地建出被推送的那一个分支；先把全部分支取到
+      # checkout 只在本地建出被推送的那一个分支；先把全部分支取到
       # refs/remotes/mirror/*，推送时才能覆盖 Gitee 上的所有分支。
-      # 这里刻意不用 --prune：源分支不全时会把 Gitee 上的分支误删。
+      # 刻意不用 --prune：源分支不全时会把 Gitee 上的分支误删。
       - name: 取全部分支
         run: git fetch --no-tags origin '+refs/heads/*:refs/remotes/mirror/*'
 
       - name: 推送全部分支与标签到 Gitee
         run: |
-          git remote add gitee git@gitee.com:SetsuMu/imgtoolbox-pyapp.git
           git push --force gitee \
             'refs/remotes/mirror/*:refs/heads/*' \
             'refs/tags/*:refs/tags/*'

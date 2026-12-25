@@ -247,8 +247,15 @@ GitHub 是主仓，Gitee 是镜像，两者内容完全一致。
 | `web` | 合并前的纯前端状态留档 |
 
 镜像由 `.github/workflows/mirror-to-gitee.yml` 完成：推到 `main` 后自动
-把全部分支与标签同步到 Gitee。需要先在 Gitee 仓库添加只读部署公钥，
-并把私钥存进 GitHub Secrets（名字 `GITEE_SSH_KEY`）。
+把全部分支与标签同步到 Gitee。凭据二选一，存进 GitHub
+Settings → Secrets and variables → Actions：
+
+| Secret | 怎么拿 | 说明 |
+| --- | --- | --- |
+| `GITEE_TOKEN` | Gitee「设置 → 私人令牌」生成，勾选 projects 权限 | 最省事，推荐先用这个 |
+| `GITEE_SSH_KEY` | Gitee 仓库「管理 → 部署公钥」添加只读公钥，私钥存进 Secrets | 更安全，适合长期使用 |
+
+两个都没配时，工作流会直接提示该做什么，而不是抛一个看不懂的 git 错误码。
 
 ## 合并形态（网页前端 + Python 内核）
 
