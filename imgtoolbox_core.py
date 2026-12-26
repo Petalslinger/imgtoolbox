@@ -37,6 +37,8 @@ from reportlab import rl_config
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas as pdf_canvas
 
+from imgtoolbox_ocr import draw_text_layer
+
 if TYPE_CHECKING:  # pragma: no cover - 仅用于类型标注，运行时不导入
     from imgtoolbox_journal import Journal
 
@@ -1508,6 +1510,20 @@ def _restore_moved(moved: Sequence[tuple[int, PlanItem, Path]]) -> None:
 
 # ---------------------------------------------------------------- PDF 写出
 
+def _ocr_boxes(engine, path: Path) -> list:
+    """跑一次 OCR；失败就当这一页没有文字，不影响整份 PDF。"""
+    try:
+        with Image.open(path) as source:
+            image = ImageOps.exif_transpose(source)
+            image.load()
+    except (OSError, ValueError):
+        return []
+    try:
+        return list(engine.recognize(image))
+    except Exception:                # noqa: BLE001
+        return []
+
+
 def _jpeg_image_for_pdf(
     path: Path, quality: int) -> tuple[ImageReader, BytesIO, int, int]:
     """把图片转成内存里的 JPEG，供 PDF 直接以 DCTDecode 嵌入。
@@ -1544,6 +1560,9 @@ def build_pdf(
     progress: Callable[[int, int], None] | None = None,
     should_stop: Callable[[], bool] | None = None,
     jpeg_quality: int | None = None,
+    ocr_engine=None,
+    ocr_font: str | None = None,
+    stats: dict | None = None,
 ) -> int:
     """按顺序把图片合成 PDF，返回页数。
 
@@ -1555,6 +1574,8 @@ def build_pdf(
     - 1 像素 = 1 PDF 点（72 dpi），不套 A4；
     - 应用 EXIF 方向；透明 PNG 使用白底；
     - 先写临时文件，成功后再原子替换，失败不会留下半份 PDF。
+    - 给了 ocr_engine 与 ocr_font 时，把 OCR 认出的文字以不可见文本叠加
+      到页面上，PDF 因此可以搜索、复制文字；stats 里会带上统计。
     """
     paths = [Path(path) for path in image_paths]
     if not paths:
@@ -1607,6 +1628,8 @@ def build_pdf(
         document = pdf_canvas.Canvas(
             str(temp), pagesize=(page_width, first_page_height))
         pages = 0
+        ocr_pages = 0
+        ocr_blocks = 0
         buffers: list[BytesIO] = []
         try:
             for path, width, height, orientation, file_format in entries:
@@ -1626,9 +1649,14 @@ def build_pdf(
                 convert_to_jpeg = (
                     jpeg_quality is not None
                     and file_format != "jpeg")
+                if ocr_engine is not None and orientation != 1:
+                    # OCR 要正立的页面：改走「解码后重绘」的路径，
+                    # 这样页面上的图和文字层在同一个坐标系里
+                    convert_to_jpeg = True
                 if convert_to_jpeg:
                     reader, buffer, _img_w, _img_h = _jpeg_image_for_pdf(
-                        path, jpeg_quality)
+                        path,
+                        jpeg_quality if jpeg_quality is not None else 92)
                     buffers.append(buffer)
                     draw_width = display_width * scale
                     draw_height = display_height * scale
@@ -1658,6 +1686,24 @@ def build_pdf(
                         draw_width,
                         draw_height,
                         mask="auto")
+                if ocr_engine is not None and ocr_font:
+                    boxes = _ocr_boxes(ocr_engine, path)
+                    if boxes:
+                        # 文字块与页面里那张图共用一套坐标
+                        image_height = (
+                            display_height if reader is not None else height)
+                        drawn = draw_text_layer(
+                            document,
+                            -draw_width / 2.0,
+                            -draw_height / 2.0,
+                            image_height,
+                            boxes,
+                            scale,
+                            ocr_font,
+                        )
+                        if drawn:
+                            ocr_pages += 1
+                            ocr_blocks += drawn
                 document.restoreState()
                 document.showPage()
                 pages += 1
@@ -1682,4 +1728,7 @@ def build_pdf(
         _unlink_quietly(temp)
         raise ImageToolboxError(f"写入 PDF 失败：{exc}") from exc
 
+    if stats is not None:
+        stats["ocr_pages"] = ocr_pages
+        stats["ocr_blocks"] = ocr_blocks
     return pages
