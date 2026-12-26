@@ -67,6 +67,19 @@ window.ITB = window.ITB || {};
   }
 
   /** 上传单个文件，返回 {id, name, rel} */
+  /** 桌面模式：让启动器弹原生「选择文件夹」，拿到路径。 */
+  function pickFolder() {
+    return fetch(apiUrl('api/pick-folder'), { method: 'POST' })
+      .then(readJson).then(function (body) {
+        if (body.error) throw new Error(body.error);
+        var folder = body.folder || '';
+        if (window.ITB && window.ITB.state) {
+          window.ITB.state.outputRoot = folder;
+        }
+        return folder;
+      });
+  }
+
   function upload(item) {
     var name = encodeURIComponent(item.name || 'image');
     var rel = encodeURIComponent(item.relPath || '');
@@ -155,11 +168,14 @@ window.ITB = window.ITB || {};
         });
       });
     }, Promise.resolve()).then(function () {
+      var outputRoot = (window.ITB && window.ITB.state)
+        ? (window.ITB.state.outputRoot || '') : '';
       return jsonPost('api/run', {
         section: sectionId,
         params: params || {},
         files: uploaded,
-        options: options || {}
+        options: options || {},
+        outputRoot: outputRoot
       });
     }).then(function (res) {
       if (!res.job) throw new Error(res.error || '无法启动任务');
@@ -193,6 +209,7 @@ window.ITB = window.ITB || {};
 
   ITB.backend = {
     detect: detect,
+    pickFolder: pickFolder,
     setBase: function (url) { state.base = url || ''; return state.base; },
     base: function () { return state.base; },
     available: function () { return state.available; },

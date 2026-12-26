@@ -58,6 +58,7 @@ window.ITB = window.ITB || {};
 
     bindTabs();
     bindToolbar();
+    bindOutputFolder();
     bindRunButtons();
     bindProgress();
 
@@ -70,6 +71,34 @@ window.ITB = window.ITB || {};
         e.preventDefault();
         e.returnValue = '';
       }
+    });
+  }
+
+  /* ============================================================
+     输出文件夹（桌面模式）
+     ============================================================ */
+
+  function bindOutputFolder() {
+    var btn = U.$('btn-output-folder');
+    var hint = U.$('output-folder-hint');
+    if (!btn) return;
+
+    btn.addEventListener('click', function () {
+      if (!ITB.backend || !ITB.backend.available()) return;
+      ITB.backend.pickFolder().then(function (folder) {
+        hint.textContent = folder ? ('输出到 ' + folder) : '';
+        hint.classList.toggle('is-hidden', !folder);
+      }, function (err) {
+        hint.textContent = String(err && err.message || err);
+        hint.classList.remove('is-hidden');
+      });
+    });
+
+    if (!ITB.backend || !ITB.backend.detect) return;
+    ITB.backend.detect().then(function (info) {
+      var canPick = !!(info && info.canPickFolder);
+      btn.classList.toggle('is-hidden', !canPick);
+      if (!canPick) hint.classList.add('is-hidden');
     });
   }
 
