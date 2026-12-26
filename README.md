@@ -7,6 +7,7 @@
 | **桌面版** | `python imgtoolbox.py` 或打包 exe | tkinter 界面；**可原位复写**；①–④ 完整规则；EXIF/ICC 透传；可撤销 |
 | **网页版** | 双击 `web/index.html` | **零依赖、免安装、跨平台**；现代界面与拖拽排序；输出 ZIP / PDF |
 | **合并形态** | `python imgtoolbox_web.py` | 网页版的界面 **+** Python 内核的处理能力，同一套规则语义 |
+| **桌面模式** | `python imgtoolbox_desktop.py` | 网页界面 + Python 内核 + 原生「选择文件夹」：结果**直接写回磁盘**（保留目录结构），不用下载 ZIP |
 
 内核 `imgtoolbox_core.py` 把**计划与执行分开**（`plan_*` 是纯函数，界面只是计划的渲染器），
 写盘一律先写同目录临时文件再 `os.replace` 原子替换。
@@ -20,6 +21,7 @@
 pip install -r requirements.txt
 python imgtoolbox.py        :: 桌面版
 python imgtoolbox_web.py    :: 网页前端 + Python 内核
+python imgtoolbox_desktop.py :: 同上，但多一个「选择文件夹」，结果写回磁盘
 ```
 
 只处理 JPG / JPEG / PNG / WebP。
@@ -77,6 +79,17 @@ python imgtoolbox_web.py    :: 网页前端 + Python 内核
 - 「取消」在当前图片处理完后生效；取消或出错不会自动回滚已写入的文件，可手动撤销。
 - 不支持 HEIC 与 GIF 动图；超过 Windows 260 字符的路径可能失败。
 
+## 桌面模式：把结果写回磁盘
+
+浏览器拿不到本地路径，所以纯网页模式只能下载 ZIP。`imgtoolbox_desktop.py`
+补上了这一块：它在主线程弹原生「选择文件夹」对话框，前端通过
+`/api/pick-folder` 拿到路径，之后执行时结果直接写到那个文件夹里，
+并保留导入时的相对目录结构（`相册/子目录/新名字.jpg`）。
+
+```bat
+python imgtoolbox_desktop.py --output D:\相册\成品
+```
+
 ## 目录结构
 
 | 文件 | 作用 |
@@ -86,6 +99,7 @@ python imgtoolbox_web.py    :: 网页前端 + Python 内核
 | `imgtoolbox_journal.py` | 事务日志与撤销：备份原文件、记录改动、逆序还原 |
 | `imgtoolbox_server.py` | 本地处理服务：把内核开放给网页前端 |
 | `imgtoolbox_web.py` | 启动器：起服务并打开浏览器，即「网页前端 + Python 内核」 |
+| `imgtoolbox_desktop.py` | 桌面模式启动器：多一个原生「选择文件夹」，结果写回磁盘 |
 | `web/` | 网页版：`index.html` + `js/` + `css/` + `selftest.html` |
 | `docs/` | [SPEC](docs/SPEC.md) 行为规格、[DIVERGENCES](docs/DIVERGENCES.md) 差异、[BRANCHES](docs/BRANCHES.md) 分支计划 |
 | `tests/` | 核心、界面、撤销、服务端与共享测试向量 |
