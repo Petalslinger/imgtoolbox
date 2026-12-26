@@ -90,7 +90,14 @@ class ServerTestCase(unittest.TestCase):
         self.assertEqual(status, 200, raw)
         return json.loads(raw.decode("utf-8"))["id"]
 
-    def _run(self, section: str, files, params=None, options=None) -> str:
+    def _run(
+        self,
+        section: str,
+        files,
+        params=None,
+        options=None,
+        output_root: str = "",
+    ) -> str:
         status, body = self._json(
             "/api/run",
             {
@@ -98,6 +105,7 @@ class ServerTestCase(unittest.TestCase):
                 "params": params or {},
                 "files": files,
                 "options": options or {},
+                "outputRoot": output_root,
             },
             "POST",
         )
@@ -132,6 +140,39 @@ class ServerTestCase(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("charset=utf-8", headers["Content-Type"])
         self.assertIn(b"script", body.lower())
+
+    def test_output_root_writes_files_to_disk(self) -> None:
+        # 桌面模式：结果直接写回磁盘，并保留导入时的相对目录
+        out = self.server.store.root / "out"
+        upload_id = self._upload("a.jpg", jpeg_bytes(), rel="相册/a.jpg")
+        job = self._run(
+            "shell",
+            [{"id": upload_id, "name": "a.jpg", "rel": "相册/a.jpg"}],
+            {"prefixOn": True, "prefix": "new_"},
+            output_root=str(out),
+        )
+        result = self._wait(job)
+        self.assertEqual(result["status"], "done", result.get("errors"))
+        self.assertEqual(result["result"]["kind"], "files")
+        written = out / "相册" / "new_a.jpg"
+        self.assertTrue(written.exists(), "结果应写回输出文件夹")
+        self.assertEqual(
+            result["result"]["paths"], [str(written)])
+
+    def test_pick_folder_endpoint(self) -> None:
+        picked = self.server.store.root / "picked"
+        self.server.on_pick_folder = lambda: str(picked)
+        status, raw, _headers = self._request(
+            "/api/pick-folder", b"", "POST")
+        self.assertEqual(status, 200, raw)
+        body = json.loads(raw.decode("utf-8"))
+        self.assertEqual(body["folder"], str(picked))
+        self.assertEqual(self.server.output_root, str(picked))
+
+    def test_health_reports_pick_support(self) -> None:
+        status, body = self._json("/api/health")
+        self.assertEqual(status, 200)
+        self.assertIn("canPickFolder", body)
 
     def test_missing_file_returns_404_without_crashing(self) -> None:
         # 回归：send_error 的中文原因短语会抛 UnicodeEncodeError，

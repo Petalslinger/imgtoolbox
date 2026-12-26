@@ -34,6 +34,9 @@ window.ITB = window.ITB || {};
     busy: false,
     cancelRequested: false,
 
+    /* 桌面模式下的输出文件夹；空 = 只下载 ZIP */
+    outputRoot: ''
+
     /* 常量 */
     limits: {
       maxPreviewThumbs: 600,    // 缩略图数量上限，避免大批量时渲染卡顿

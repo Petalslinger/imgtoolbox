@@ -140,6 +140,7 @@ class Job:
     params: dict[str, Any] = field(default_factory=dict)
     options: dict[str, Any] = field(default_factory=dict)
     files: list[dict[str, Any]] = field(default_factory=list)
+    output_root: str = ""      # 非空则结果直接写回这个文件夹
 
     status: str = "running"       # running / done / error / cancelled
     done: int = 0
@@ -210,6 +211,7 @@ class Store:
         params: dict[str, Any],
         files: list[dict[str, Any]],
         options: dict[str, Any],
+        output_root: str = "",
     ) -> Job:
         job = Job(
             id=uuid.uuid4().hex[:12],
@@ -217,6 +219,7 @@ class Store:
             params=params or {},
             options=options or {},
             files=files or [],
+            output_root=output_root or "",
         )
         with self.lock:
             self.jobs[job.id] = job
@@ -322,12 +325,26 @@ class Runner:
             return
 
         arcnames: dict[str, str] = {}
+        written: list[str] = []
+        root = self._output_dir(workdir)
         for result in results:
             if not result.ok or result.path is None:
                 continue
             source = Path(result.path)
-            arcnames[source.name] = self._arcname(
-                result.item.photo.path.name, source.name)
+            if root is not None:
+                written.append(str(self._place(
+                    result.item.photo.path.name, source, root)))
+            else:
+                arcnames[source.name] = self._arcname(
+                    result.item.photo.path.name, source.name)
+        if root is not None:
+            job.result = {
+                "kind": "files",
+                "entries": len(written),
+                "paths": written,
+            }
+            job.status = "done"
+            return
         blob = workdir / "result.zip"
         entries = _zip_named(workdir, blob, arcnames)
         job.blob_path = blob
@@ -370,6 +387,8 @@ class Runner:
         total = len(plan)
         done = 0
         produced: dict[str, str] = {}
+        written: list[str] = []
+        root = self._output_dir(workdir)
         for item in plan:
             if job.cancel.is_set():
                 job.status = "cancelled"
@@ -388,9 +407,21 @@ class Runner:
             except Exception as exc:                      # noqa: BLE001
                 job.errors.append(f"{item.photo.path.name}：{exc}")
                 continue
-            produced[Path(out).name] = self._arcname(
-                item.photo.path.name, Path(out).name)
+            if root is not None:
+                written.append(str(self._place(
+                    item.photo.path.name, Path(out), root)))
+            else:
+                produced[Path(out).name] = self._arcname(
+                    item.photo.path.name, Path(out).name)
 
+        if root is not None:
+            job.result = {
+                "kind": "files",
+                "entries": len(written),
+                "paths": written,
+            }
+            job.status = "done"
+            return
         blob = workdir / "result.zip"
         entries = _zip_named(outdir, blob, produced)
         job.blob_path = blob
@@ -412,7 +443,9 @@ class Runner:
             None if quality is None
             else max(60, min(100, int(quality)))
         )
-        pdf_path = workdir / (name or "imgtoolbox.pdf")
+        root = self._output_dir(workdir)
+        pdf_path = (root if root is not None else workdir) / (
+            name or "imgtoolbox.pdf")
         if pdf_path.suffix.lower() != ".pdf":
             pdf_path = pdf_path.with_suffix(".pdf")
 
@@ -439,6 +472,15 @@ class Runner:
         if job.cancel.is_set():
             job.status = "cancelled"
             return
+        if root is not None:
+            job.result = {
+                "kind": "files",
+                "entries": 1,
+                "pages": pages,
+                "paths": [str(pdf_path)],
+            }
+            job.status = "done"
+            return
         job.blob_path = pdf_path
         job.blob_kind = "pdf"
         job.result = {
@@ -449,6 +491,35 @@ class Runner:
         job.status = "done"
 
     # 工具
+
+    def _output_dir(self, workdir: Path) -> Path | None:
+        """有输出根目录就直接写回磁盘，否则走临时目录 + ZIP。"""
+        root = (self.job.output_root or "").strip()
+        if not root:
+            return None
+        path = Path(root).expanduser()
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return None
+        return path
+
+    def _rel_dir(self, working_name: str) -> str:
+        """源文件在导入目录里的相对路径（不含文件名）。"""
+        entry = self._names.get(working_name)
+        rel = entry[1] if entry else ""
+        slash = rel.rfind("/")
+        return rel[:slash] if slash >= 0 else ""
+
+    def _place(self, working_name: str, produced: Path, root: Path) -> Path:
+        """把产物挪到输出根目录里对应的相对位置。"""
+        rel = self._rel_dir(working_name)
+        target_dir = root / rel if rel else root
+        target_dir.mkdir(parents=True, exist_ok=True)
+        target = target_dir / produced.name
+        if produced != target:
+            shutil.move(str(produced), str(target))
+        return target
 
     def _collect(self, workdir: Path) -> list[Photo]:
         """把上传的文件搬到任务目录，并读出图片信息。
@@ -572,6 +643,9 @@ class Handler(BaseHTTPRequestHandler):
                 "app": APP_VERSION,
                 "core": CORE_VERSION,
                 "caps": ["shell", "resize", "format", "pdf"],
+                "outputRoot": self.server.output_root,
+                "canPickFolder": bool(
+                    getattr(self.server, "on_pick_folder", None)),
             })
             return
 
@@ -610,6 +684,23 @@ class Handler(BaseHTTPRequestHandler):
             })
             return
 
+        if path == "/api/pick-folder":
+            picker = getattr(self.server, "on_pick_folder", None)
+            if picker is None:
+                self._send_json(
+                    {"error": "当前服务没有提供选择文件夹的功能"},
+                    501)
+                return
+            try:
+                folder = picker()
+            except Exception as exc:                     # noqa: BLE001
+                self._send_json({"error": str(exc)}, 500)
+                return
+            if folder:
+                self.server.output_root = str(folder)
+            self._send_json({"folder": str(folder or "")})
+            return
+
         if path == "/api/run":
             try:
                 payload = json.loads(self._body() or b"{}")
@@ -621,6 +712,7 @@ class Handler(BaseHTTPRequestHandler):
                 params=payload.get("params") or {},
                 files=payload.get("files") or [],
                 options=payload.get("options") or {},
+                output_root=str(payload.get("outputRoot") or ""),
             )
             threading.Thread(
                 target=self._run_job, args=(job,), daemon=True).start()
@@ -699,16 +791,31 @@ class LocalServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, addr: tuple[str, int], store: Store) -> None:
+    def __init__(
+        self,
+        addr: tuple[str, int],
+        store: Store,
+        on_pick_folder=None,
+        output_root: str = "",
+    ) -> None:
         super().__init__(addr, Handler)
         self.store = store
+        # 由启动器注入：在主线程弹「选择文件夹」对话框
+        self.on_pick_folder = on_pick_folder
+        self.output_root = output_root
 
 
 def create_server(
-    host: str = "127.0.0.1", port: int = 0, workdir: Path | None = None
+    host: str = "127.0.0.1",
+    port: int = 0,
+    workdir: Path | None = None,
+    on_pick_folder=None,
+    output_root: str = "",
 ) -> LocalServer:
     root = workdir or Path(tempfile.mkdtemp(prefix="imgtoolbox-server-"))
-    return LocalServer((host, port), Store(root))
+    return LocalServer(
+        (host, port), Store(root),
+        on_pick_folder=on_pick_folder, output_root=output_root)
 
 
 def main() -> None:
