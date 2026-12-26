@@ -141,6 +141,45 @@ class ServerTestCase(unittest.TestCase):
         self.assertIn("charset=utf-8", headers["Content-Type"])
         self.assertIn(b"script", body.lower())
 
+    def test_plan_endpoint_uses_the_core(self) -> None:
+        # 预览与执行都以内核的计划为准
+        status, body = self._json(
+            "/api/plan",
+            {
+                "section": "shell",
+                "params": {"prefixOn": True, "prefix": "new_"},
+                "files": [
+                    {"name": "a.jpg", "rel": "相册/a.jpg",
+                     "width": 100, "height": 80},
+                ],
+            },
+            "POST",
+        )
+        self.assertEqual(status, 200, body)
+        plan = body["plan"]
+        self.assertEqual(len(plan), 1)
+        self.assertEqual(plan[0]["target"], "new_a.jpg")
+        self.assertEqual(plan[0]["status"], "ok")
+
+    def test_plan_endpoint_reports_conflicts(self) -> None:
+        status, body = self._json(
+            "/api/plan",
+            {
+                "section": "shell",
+                "params": {"folderNameOn": True},
+                "files": [
+                    {"name": "a.jpg", "rel": "相册/a.jpg",
+                     "width": 10, "height": 10},
+                    {"name": "b.jpg", "rel": "相册/b.jpg",
+                     "width": 10, "height": 10},
+                ],
+            },
+            "POST",
+        )
+        self.assertEqual(status, 200, body)
+        statuses = {item["status"] for item in body["plan"]}
+        self.assertIn("conflict", statuses)
+
     def test_output_root_writes_files_to_disk(self) -> None:
         # 桌面模式：结果直接写回磁盘，并保留导入时的相对目录
         out = self.server.store.root / "out"

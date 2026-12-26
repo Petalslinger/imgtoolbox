@@ -67,6 +67,28 @@ window.ITB = window.ITB || {};
   }
 
   /** 上传单个文件，返回 {id, name, rel} */
+  /**
+   * 让内核出计划：预览与执行都以它为准，网页端不再自己算一遍规则。
+   * files 只需要 {name, relPath, width, height}。
+   */
+  function plan(sectionId, files, params) {
+    var payload = (files || []).map(function (item) {
+      return {
+        name: item.name,
+        rel: item.relPath || '',
+        width: item.width || 0,
+        height: item.height || 0
+      };
+    });
+    return jsonPost('api/plan', {
+      section: sectionId,
+      params: params || {},
+      files: payload
+    }).then(function (body) {
+      return body.plan || [];
+    });
+  }
+
   /** 桌面模式：让启动器弹原生「选择文件夹」，拿到路径。 */
   function pickFolder() {
     return fetch(apiUrl('api/pick-folder'), { method: 'POST' })
@@ -209,6 +231,7 @@ window.ITB = window.ITB || {};
 
   ITB.backend = {
     detect: detect,
+    plan: plan,
     pickFolder: pickFolder,
     setBase: function (url) { state.base = url || ''; return state.base; },
     base: function () { return state.base; },

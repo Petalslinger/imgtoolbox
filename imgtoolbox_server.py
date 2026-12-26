@@ -25,6 +25,7 @@ import threading
 import uuid
 import zipfile
 from dataclasses import dataclass, field
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -33,11 +34,13 @@ from urllib.parse import parse_qs, unquote, urlparse
 from imgtoolbox_core import (
     FORMAT_EXTENSIONS,
     FormatSpec,
+    ImageToolboxError,
     Photo,
     RenameRule,
     ResizeSpec,
     build_pdf,
     execute_rename,
+    format_of_suffix,
     plan_format,
     plan_pdf,
     plan_rename,
@@ -259,6 +262,62 @@ def _zip_named(folder: Path, target: Path, names: dict[str, str]) -> int:
             archive.write(path, arcname)
             count += 1
     return count
+
+
+def _synthetic_photo(item: dict[str, Any]) -> Photo:
+    """按前端给的信息合成一个 Photo。
+
+    计划只需要名字、尺寸和所在文件夹，不必真的把文件传上来。
+    """
+    name = str(item.get("name", "") or "image.jpg")
+    rel = str(item.get("rel", "") or "")
+    parent = Path(rel).parent.name if rel else ""
+    path = Path(parent) / name if parent else Path(name)
+    return Photo(
+        path=path,
+        width=max(1, int(item.get("width") or 0)),
+        height=max(1, int(item.get("height") or 0)),
+        taken=None,
+        modified=datetime.now(),
+        file_format=format_of_suffix(path.suffix),
+    )
+
+
+def plan_for_section(
+    section: str,
+    params: dict[str, Any],
+    files: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """用内核算出计划 —— 前端的预览与执行都以它为准。"""
+    photos = [_synthetic_photo(item) for item in files]
+    if not photos:
+        return []
+
+    if section == "shell":
+        items = plan_rename(photos, rename_rule_from(params), in_place=True)
+    elif section == "resize":
+        items = plan_resize(
+            photos, resize_spec_from(params), in_place=True)
+    elif section == "format":
+        items = plan_format(
+            photos, format_spec_from(params), in_place=True)
+    elif section == "pdf":
+        items = plan_pdf(photos, Path("preview.pdf"), overwrite=True)
+    else:
+        raise ImageToolboxError(f"未知的分区：{section}")
+
+    out: list[dict[str, Any]] = []
+    for item in items:
+        out.append({
+            "name": item.photo.path.name,
+            "target": item.target.name,
+            "status": item.status,
+            "message": item.message,
+            "changed": item.changed,
+            "targetSize": list(item.target_size) if item.target_size else None,
+            "pageSize": list(item.page_size) if item.page_size else None,
+        })
+    return out
 
 
 class Runner:
@@ -682,6 +741,24 @@ class Handler(BaseHTTPRequestHandler):
                 "name": upload.name,
                 "bytes": len(data),
             })
+            return
+
+        if path == "/api/plan":
+            try:
+                payload = json.loads(self._body() or b"{}")
+            except json.JSONDecodeError as exc:
+                self._send_json({"error": f"请求格式有误：{exc}"}, 400)
+                return
+            try:
+                plan = plan_for_section(
+                    str(payload.get("section", "")),
+                    payload.get("params") or {},
+                    payload.get("files") or [],
+                )
+            except ImageToolboxError as exc:
+                self._send_json({"error": str(exc)}, 400)
+                return
+            self._send_json({"plan": plan})
             return
 
         if path == "/api/pick-folder":

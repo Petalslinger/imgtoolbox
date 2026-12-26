@@ -44,6 +44,10 @@ window.ITB = window.ITB || {};
     id: 'shell',
     els: {},
 
+    // 内核给出的计划；有本地服务时以它为准
+    kernelPlan: null,
+    planSig: '',
+
     params: function () {
       var e = shell.els;
       return {
@@ -182,7 +186,7 @@ window.ITB = window.ITB || {};
           '勾选后可使用自定义名单 / 文件夹名 / 页码补零。';
       }
 
-      var plan = shell.plan();
+      var plan = shell.currentPlan(selected);
       var failed = plan.filter(function (n) { return n.failed; });
       var dup = ITB.rename.findDuplicates(
         plan.filter(function (n) { return !n.failed; })
@@ -253,7 +257,56 @@ window.ITB = window.ITB || {};
         e.status.className = 'run-status';
       }
 
+      shell.requestKernelPlan(selected);
+
       return plan;
+    },
+
+    /** 优先用内核的计划；没有本地服务时才退回网页端自己算。 */
+    currentPlan: function (selected) {
+      if (shell.kernelPlan && shell.kernelPlan.length === selected.length) {
+        return shell.kernelPlan;
+      }
+      return shell.plan();
+    },
+
+    /** 把内核的计划转成和本地一样的结构。 */
+    toLocalPlan: function (items, selected) {
+      var out = [];
+      for (var i = 0; i < selected.length; i++) {
+        var f = selected[i];
+        var item = items[i] || {};
+        var target = item.target || f.name;
+        out.push({
+          file: f,
+          originalName: f.name,
+          finalName: target,
+          changed: item.changed !== false && target !== f.name,
+          failed: item.status === 'invalid' || item.status === 'conflict'
+        });
+      }
+      return out;
+    },
+
+    /** 让内核出计划，回来后重画预览。 */
+    requestKernelPlan: function (selected) {
+      if (!ITB.backend || !ITB.backend.available()) return;
+      var sig = JSON.stringify([
+        shell.params(),
+        selected.map(function (f) {
+          return f.name + ':' + (f.width || 0) + 'x' + (f.height || 0);
+        })
+      ]);
+      if (sig === shell.planSig) return;
+      shell.planSig = sig;
+      var params = shell.params();
+      ITB.backend.plan('shell', selected, params).then(function (items) {
+        if (sig !== shell.planSig) return;   // 已经有更新的请求了
+        shell.kernelPlan = shell.toLocalPlan(items, selected);
+        shell.refresh();
+      }, function () {
+        /* 内核不可用就继续用本地结果 */
+      });
     }
   };
 
