@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import os
 import shutil
 import sys
 import time
@@ -45,6 +46,11 @@ class GuiPreviewTests(unittest.TestCase):
         self.tmp.mkdir()
         self.addCleanup(shutil.rmtree, self.tmp, True)
 
+        # 撤销数据写到临时目录，别污染用户真实的 %LOCALAPPDATA%
+        previous = os.environ.get("IMGBOX_UNDO_DIR")
+        os.environ["IMGBOX_UNDO_DIR"] = str(self.tmp / "undo")
+        self.addCleanup(self._restore_undo_dir, previous)
+
         try:
             self.root = tk.Tk()
         except tk.TclError as exc:
@@ -53,11 +59,25 @@ class GuiPreviewTests(unittest.TestCase):
         self.app = gui.App(self.root)
         self.addCleanup(self._close)
 
+    def _restore_undo_dir(self, previous: str | None) -> None:
+        if previous is None:
+            os.environ.pop("IMGBOX_UNDO_DIR", None)
+        else:
+            os.environ["IMGBOX_UNDO_DIR"] = previous
+
     def _close(self) -> None:
         try:
             self.app._on_close()
         except tk.TclError:
             pass
+
+    def _wait_until_idle(self, timeout: float = 30.0) -> None:
+        """等后台任务结束（任务在子线程里跑）。"""
+        deadline = time.monotonic() + timeout
+        while self.app.busy and time.monotonic() < deadline:
+            self.root.update()
+            time.sleep(0.02)
+        self.root.update()
 
     def _add_photos(self, *names: str) -> list[Path]:
         paths = []
@@ -269,6 +289,38 @@ class GuiPreviewTests(unittest.TestCase):
         self.assertEqual(updated.height, 240)
         self.assertEqual(updated.image_format, "png")
         self.assertEqual(updated.path, paths[0])
+
+    def test_undo_restores_in_place_resize(self) -> None:
+        # 端到端：原地改分辨率 -> 撤销 -> 文件逐字节还原
+        paths = self._add_photos("a.jpg")
+        original = paths[0].read_bytes()
+
+        self.app.notebook.select(self.app.tab_frames["resize"])
+        self.app.resize_mode_var.set("按宽度")
+        self.app.resize_value_var.set("60")
+        self.app.in_place_var.set(True)
+        self.app._refresh_all()
+
+        with mock.patch.object(
+                gui.messagebox, "askyesno", return_value=True):
+            self.app.execute()
+        self._wait_until_idle()
+
+        with Image.open(paths[0]) as image:
+            self.assertEqual(image.size, (60, 40))
+        self.assertEqual(
+            str(self.app.undo_button.cget("state")), "normal")
+
+        with mock.patch.object(
+                gui.messagebox, "askyesno", return_value=True):
+            self.app.undo_last()
+        self._wait_until_idle()
+
+        self.assertEqual(paths[0].read_bytes(), original)
+        with Image.open(paths[0]) as image:
+            self.assertEqual(image.size, (120, 80))
+        self.assertEqual(
+            str(self.app.undo_button.cget("state")), "disabled")
 
     def test_invalid_rule_shows_error(self) -> None:
         self._add_photos("a.jpg")

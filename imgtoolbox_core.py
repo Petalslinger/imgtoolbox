@@ -30,12 +30,15 @@ from dataclasses import dataclass
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
-from typing import Callable, Iterable, Sequence
+from typing import TYPE_CHECKING, Callable, Iterable, Sequence
 
 from PIL import Image, ImageOps
 from reportlab import rl_config
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas as pdf_canvas
+
+if TYPE_CHECKING:  # pragma: no cover - 仅用于类型标注，运行时不导入
+    from imgtoolbox_journal import Journal
 
 # PDF 里的图片流默认会被 reportlab 再做一层 ASCII85 编码，体积凭空多约 25%。
 # 改成二进制流后内容不变，所有 PDF 阅读器都能打开，JPEG 基本等于原图大小。
@@ -1188,12 +1191,16 @@ def process_photo(
     format_spec: FormatSpec | None = None,
     in_place: bool = False,
     overwrite: bool = False,
+    journal: "Journal | None" = None,
+    backup: bool = True,
 ) -> Path:
     """处理单张图片并写入 ``out_path``，返回实际写入的路径。
 
     - 仅缩放且尺寸不变：直接返回源路径，不重编码；
     - 需要写入时：先写同目录临时文件，再原子替换，避免中途崩溃留下半张图；
-    - 原位复写且改了扩展名：新文件写好后删除旧文件。
+    - 原位复写且改了扩展名：新文件写好后删除旧文件；
+    - 给了 journal 且原位改写会毁掉源文件时，先备份原字节再写，
+      写成功后记一条日志，事后可以撤销。
     """
     out_path = Path(out_path)
     source = photo.path
@@ -1213,6 +1220,7 @@ def process_photo(
 
     temp = _temp_path_for(out_path)
     remove_source = in_place and not same_path
+    backup_path: Path | None = None
 
     try:
         with Image.open(source) as raw:
@@ -1260,6 +1268,10 @@ def process_photo(
                 else QUALITY_DEFAULT
             )
 
+            # 原位改写会毁掉源文件：先备份原字节，之后才可能撤销
+            if journal is not None and backup and (same_path or remove_source):
+                backup_path = journal.backup_source(source)
+
             _save_image(
                 image, temp, final_format, quality,
                 exif_bytes, icc_profile, dpi)
@@ -1287,6 +1299,19 @@ def process_photo(
             raise ImageToolboxError(
                 f"新文件已写入，但无法删除旧文件 {source.name}：{exc}") from exc
 
+    if journal is not None and backup_path is not None:
+        entry = journal.add_rewrite(
+            source=source,
+            target=out_path,
+            backup=backup_path,
+            width=photo.width,
+            height=photo.height,
+            image_format=photo.image_format,
+        )
+        entry.written_at = datetime.now().timestamp()
+        journal.capture_state(entry, out_path)
+        journal.save()
+
     return out_path
 
 
@@ -1305,6 +1330,7 @@ def execute_rename(
     overwrite: bool = False,
     progress: Callable[[int, int, PlanItem], None] | None = None,
     should_stop: Callable[[], bool] | None = None,
+    journal: "Journal | None" = None,
 ) -> list[JobResult]:
     """执行重命名计划，返回与 ``items`` 对齐的结果。
 
@@ -1380,6 +1406,14 @@ def execute_rename(
                 else:
                     results[index] = JobResult(
                         item=item, ok=True, path=item.target)
+                    if journal is not None and in_place:
+                        journal.add_rename(
+                            item.photo.path,
+                            item.target,
+                            width=item.photo.width,
+                            height=item.photo.height,
+                            image_format=item.photo.image_format,
+                        )
         except JobCancelled:
             _restore_moved(moved)
             raise
