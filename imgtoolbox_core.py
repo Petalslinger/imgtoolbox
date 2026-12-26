@@ -468,6 +468,24 @@ class RenameRule:
     folder_name_on: bool = False
 
 
+_GROUP_REF = re.compile(r"\$(\d{1,2}|\{[^}]+\})")
+
+
+def _translate_group_refs(text: str) -> str:
+    """把 $1 / 1 形式的分组引用翻译成 Python 的 \\1 / \\g<1>。
+
+    网页端用 JavaScript 正则，分组引用写 $1；Python 写 \\1。两边都接受，
+    同一串里不要混用两种写法。
+    """
+    def replace(match: re.Match[str]) -> str:
+        body = match.group(1)
+        if body.startswith("{"):
+            return "\\g<" + body[1:-1] + ">"
+        return "\\" + body
+
+    return _GROUP_REF.sub(replace, text)
+
+
 def _replace_literal_insensitive(name: str, find: str, repl: str) -> str:
     """不区分大小写的字面量替换；替换串按字面处理，\1 不会被解释。"""
     if not find:
@@ -521,7 +539,7 @@ def apply_rename_rules(
             try:
                 name = re.sub(
                     rule.find,
-                    rule.replace_with,
+                    _translate_group_refs(rule.replace_with),
                     name,
                     flags=0 if rule.case_sensitive else re.IGNORECASE,
                 )

@@ -30,6 +30,14 @@
 | `feature/desktop-mode` | pywebview 壳 + 本地路径映射，让网页前端也能真正原地写回磁盘 | 无 | 新增 `imgtoolbox_desktop.py`；`web/js/backend.js` 扩展 | 3–5 人日 |
 | `feature/dist` | 安装包与分发：Inno Setup 安装器、版本信息、图标、代码签名位 | 无 | 新增 `installer/`；4 个 `ImgToolbox*.spec` | 2–3 人日 |
 
+## 进度
+
+- `feature/undo`：**已合并进 main**（squash，提交 5e5099f）。
+- `feature/spec-vectors`：**进行中** —— 已写出 [`docs/SPEC.md`](SPEC.md)、
+  [`docs/DIVERGENCES.md`](DIVERGENCES.md) 与 `tests/vectors/` 共享测试向量，
+  两端各跑一遍，结果不一致立刻暴露。
+- 其余分支尚未开始。
+
 ## 建议的合并顺序
 
 ```
