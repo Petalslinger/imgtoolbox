@@ -35,7 +35,7 @@ window.ITB = window.ITB || {};
     cancelRequested: false,
 
     /* 桌面模式下的输出文件夹；空 = 只下载 ZIP */
-    outputRoot: ''
+    outputRoot: '',
 
     /* 常量 */
     limits: {
