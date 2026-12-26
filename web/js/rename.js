@@ -65,10 +65,16 @@ window.ITB = window.ITB || {};
       }
     }
 
-    /* 2. 前缀 */
+    /* 2. 前缀 + 3. 编号 */
+    return decorate(name, index, total, p);
+  }
+
+  /**
+   * ②加前缀 + ③重新编号。④ 的结果也要叠加这两步，所以单独抽出来。
+   */
+  function decorate(name, index, total, p) {
     if (p.prefixOn && p.prefix) name = p.prefix + name;
 
-    /* 3. 编号 */
     if (p.numberOn) {
       var start = num(p.startAt, 1);
       var step = num(p.stepBy, 1);
@@ -85,6 +91,95 @@ window.ITB = window.ITB || {};
     }
 
     return name;
+  }
+
+  /* ============================================================
+     ④ 自定义重命名 / 文件夹名 / 页码补零
+
+     与 Python 内核 imgtoolbox_core.compute_rename_name 一一对应，
+     行为以 docs/SPEC.md 为准，两端结果由 tests/vectors/ 校验。
+     ============================================================ */
+
+  var IMAGE_EXTS = ['.jpeg', '.jpg', '.png', '.webp'];
+
+  /** 拆出自定义名字里的 (主名, 后缀)；没写后缀就沿用源文件的 */
+  function splitCustomName(value, fallbackSuffix) {
+    var text = String(value).trim();
+    var lowered = text.toLowerCase();
+    for (var i = 0; i < IMAGE_EXTS.length; i++) {
+      var ext = IMAGE_EXTS[i];
+      if (lowered.length > ext.length &&
+          lowered.slice(-ext.length) === ext) {
+        return {
+          base: text.slice(0, text.length - ext.length),
+          suffix: text.slice(-ext.length)
+        };
+      }
+    }
+    return { base: text, suffix: fallbackSuffix };
+  }
+
+  /** 把末尾 1-2 位页码补到三位；不是页码就原样返回 */
+  function padPageNumber(stem, width) {
+    var w = width || 3;
+    var match = /(\d+)$/.exec(stem);
+    if (!match) return stem;
+    var digits = match[1];
+    var prefix = stem.slice(0, stem.length - digits.length);
+    if (!prefix || digits.length > 2) return stem;
+    var last = prefix.charAt(prefix.length - 1);
+    if ('_-pP '.indexOf(last) < 0) return stem;
+    var padded = digits;
+    var target = Math.max(digits.length, w);
+    while (padded.length < target) padded = '0' + padded;
+    return prefix + padded;
+  }
+
+  /** 把不能出现在文件名里的字符换掉 */
+  function sanitizeComponent(text) {
+    var cleaned = String(text).replace(/[<>:"/\\|?*]/g, '_');
+    cleaned = cleaned.replace(/[\u0000-\u001f]/g, '_');
+    cleaned = cleaned.replace(/^[. ]+|[. ]+$/g, '');
+    return cleaned || '图片';
+  }
+
+  /** 按自定义名单算新文件名；行数不够时返回 null */
+  function customNameFor(stem, suffix, index, total, p) {
+    var names = p.customNames || [];
+    if (!names.length) return null;
+    var entry;
+    if (names.length === 1) {
+      entry = names[0];
+    } else if (index < names.length) {
+      entry = names[index];
+    } else {
+      return null;
+    }
+    var parts = splitCustomName(entry, suffix);
+    return decorate(parts.base, index, total, p) + parts.suffix;
+  }
+
+  /**
+   * 算出第 index 个文件的新文件名（完整名，含后缀）。
+   * 优先级：页码补零 > 文件夹名 > 自定义名单 > ①②③。
+   * 与 Python 内核同名函数行为一致。
+   */
+  function applyName(name, index, total, p, folderName) {
+    var parts = U.splitExt(name);
+    var stem = parts.base;
+    var suffix = parts.ext;
+
+    if (p.pagePadOn) {
+      return padPageNumber(stem) + suffix;
+    }
+    if (p.folderNameOn) {
+      var base = sanitizeComponent(folderName || stem);
+      return decorate(base, index, total, p) + suffix;
+    }
+    if (p.customOn) {
+      return customNameFor(stem, suffix, index, total, p);
+    }
+    return applyRules(stem, index, total, p) + suffix;
   }
 
   /* 字面量替换：以 split/join 实现，替换结果不会被再次匹配，
@@ -177,9 +272,15 @@ window.ITB = window.ITB || {};
   ITB.rename = {
     defaultParams: defaultParams,
     applyRules: applyRules,
+    decorate: decorate,
+    applyName: applyName,
     mapNames: mapNames,
     findDuplicates: findDuplicates,
-    summarize: summarize
+    summarize: summarize,
+    splitCustomName: splitCustomName,
+    padPageNumber: padPageNumber,
+    sanitizeComponent: sanitizeComponent,
+    customNameFor: customNameFor
   };
 
 })(window.ITB);

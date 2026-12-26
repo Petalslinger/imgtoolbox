@@ -82,6 +82,7 @@
 <script src="js/pdf.js"></script>
 <script src="js/pool.js"></script>
 <script src="js/sections.js"></script>
+<script src="vectors.js"></script>
 <script src="js/exporter.js"></script>
 
 <script>
@@ -1274,6 +1275,46 @@
         ITB.state.sampleId = prevSample;
       });
   })());
+
+  /* ── 共享测试向量 ─────────────────────────────────────────── */
+
+  (function () {
+    var ul = group('共享测试向量（tests/vectors/）');
+    var vectors = window.ITB_VECTORS || {};
+    for (var file in vectors) {
+      if (!Object.prototype.hasOwnProperty.call(vectors, file)) continue;
+      var cases = vectors[file].cases || [];
+      for (var i = 0; i < cases.length; i++) {
+        var c = cases[i];
+        if ((c.impls || []).indexOf('web') < 0) {
+          record(ul, true, c.id + '（跳过：网页端未实现）', '');
+          continue;
+        }
+        var got;
+        if (c.fullName) {
+          got = (c.inputs || []).map(function (item, index) {
+            var name = typeof item === 'string' ? item : (item.name || '');
+            var dir = typeof item === 'string' ? '' : (item.dir || '');
+            return ITB.rename.applyName(
+              name, index, c.inputs.length, c.params || {}, dir);
+          });
+        } else {
+          got = ITB.rename.mapNames(c.inputs, c.params || {});
+        }
+        var same;
+        if (c.expectError) {
+          same = got.some(function (v) {
+            return v === null || v === undefined;
+          });
+        } else {
+          same = got.length === c.expect.length &&
+            got.every(function (v, k) { return v === c.expect[k]; });
+        }
+        record(ul, same, c.id, same ? (c.desc || '') :
+          ('期望 ' + JSON.stringify(c.expect) + '，实际 ' + JSON.stringify(got)));
+      }
+    }
+  }());
 
   /* ── 收尾 ─────────────────────────────────────────────── */
 

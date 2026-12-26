@@ -180,6 +180,8 @@ body {
 }
 .input:disabled { opacity: .5; cursor: not-allowed; }
 .input-sm { padding: 4px 7px; font-size: 12px; }
+.input-area { width: 100%; min-height: 84px; resize: vertical;
+  font-family: var(--mono); line-height: 1.5; }
 .input[type="number"] { font-family: var(--mono); }
 
 select.input {
