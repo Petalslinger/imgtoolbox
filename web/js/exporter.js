@@ -53,7 +53,8 @@ window.ITB = window.ITB || {};
         {
           format: p.format,
           quality: p.quality,
-          changeExt: !section('format').els.keepExt.checked
+          // 勾选框勾上 = 自动改后缀（名字叫 keepExt 是历史包袱）
+          changeExt: section('format').els.keepExt.checked
         },
         {}, onProgress, isCancelled);
     }

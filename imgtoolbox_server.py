@@ -264,15 +264,17 @@ def _zip_named(folder: Path, target: Path, names: dict[str, str]) -> int:
     return count
 
 
-def _synthetic_photo(item: dict[str, Any]) -> Photo:
+def _synthetic_photo(item: dict[str, Any], root: Path) -> Photo:
     """按前端给的信息合成一个 Photo。
 
     计划只需要名字、尺寸和所在文件夹，不必真的把文件传上来。
+    路径落在一个**不存在的临时根目录**下，避免计划里的 exists()/is_dir()
+    检查撞上服务端工作目录里的真实文件。
     """
     name = str(item.get("name", "") or "image.jpg")
     rel = str(item.get("rel", "") or "")
     parent = Path(rel).parent.name if rel else ""
-    path = Path(parent) / name if parent else Path(name)
+    path = root / parent / name if parent else root / name
     return Photo(
         path=path,
         width=max(1, int(item.get("width") or 0)),
@@ -289,7 +291,9 @@ def plan_for_section(
     files: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     """用内核算出计划 —— 前端的预览与执行都以它为准。"""
-    photos = [_synthetic_photo(item) for item in files]
+    # 合成路径落在一个不存在的临时根目录下，不碰真实文件系统
+    root = Path(tempfile.gettempdir()) / f"imgtoolbox-plan-{uuid.uuid4().hex}"
+    photos = [_synthetic_photo(item, root) for item in files]
     if not photos:
         return []
 
@@ -302,7 +306,10 @@ def plan_for_section(
         items = plan_format(
             photos, format_spec_from(params), in_place=True)
     elif section == "pdf":
-        items = plan_pdf(photos, Path("preview.pdf"), overwrite=True)
+        uniform = params.get("uniformWidth", True)
+        items = plan_pdf(
+            photos, root / "preview.pdf",
+            uniform_width=bool(uniform), overwrite=True)
     else:
         raise ImageToolboxError(f"未知的分区：{section}")
 
@@ -312,8 +319,10 @@ def plan_for_section(
             "name": item.photo.path.name,
             "target": item.target.name,
             "status": item.status,
+            "reason": item.reason,
             "message": item.message,
             "changed": item.changed,
+            "format": item.photo.image_format,
             "targetSize": list(item.target_size) if item.target_size else None,
             "pageSize": list(item.page_size) if item.page_size else None,
         })

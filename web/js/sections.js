@@ -47,6 +47,7 @@ window.ITB = window.ITB || {};
     // 内核给出的计划；有本地服务时以它为准
     kernelPlan: null,
     planSig: '',
+    kernelPlanSig: '',
 
     params: function () {
       var e = shell.els;
@@ -264,10 +265,7 @@ window.ITB = window.ITB || {};
 
     /** 优先用内核的计划；没有本地服务时才退回网页端自己算。 */
     currentPlan: function (selected) {
-      if (shell.kernelPlan && shell.kernelPlan.length === selected.length) {
-        return shell.kernelPlan;
-      }
-      return shell.plan();
+      return currentKernelPlan(shell, selected, shell.params()) || shell.plan();
     },
 
     /** 把内核的计划转成和本地一样的结构。 */
@@ -290,25 +288,51 @@ window.ITB = window.ITB || {};
 
     /** 让内核出计划，回来后重画预览。 */
     requestKernelPlan: function (selected) {
-      if (!ITB.backend || !ITB.backend.available()) return;
-      var sig = JSON.stringify([
-        shell.params(),
-        selected.map(function (f) {
-          return f.name + ':' + (f.width || 0) + 'x' + (f.height || 0);
-        })
-      ]);
-      if (sig === shell.planSig) return;
-      shell.planSig = sig;
-      var params = shell.params();
-      ITB.backend.plan('shell', selected, params).then(function (items) {
-        if (sig !== shell.planSig) return;   // 已经有更新的请求了
-        shell.kernelPlan = shell.toLocalPlan(items, selected);
-        shell.refresh();
-      }, function () {
-        /* 内核不可用就继续用本地结果 */
-      });
+      fetchKernelPlan('shell', selected, shell.params(), shell,
+        shell.toLocalPlan, function () { shell.refresh(); });
     }
   };
+
+  /* ============================================================
+     通用：内核出计划
+
+     有本地服务时，预览以 /api/plan 返回的计划为准；没服务（直接打开
+     index.html）才退回各分区自己的本地计算。带签名去抖，参数与选中项
+     没变就不重复请求。
+     ============================================================ */
+
+  function planSignature(params, selected) {
+    return JSON.stringify([
+      params,
+      selected.map(function (f) {
+        return f.name + ':' + (f.width || 0) + 'x' + (f.height || 0);
+      })
+    ]);
+  }
+
+  /** 取缓存的内核计划；参数或选中项变了就当没有。 */
+  function currentKernelPlan(holder, selected, params) {
+    if (!holder.kernelPlan) return null;
+    if (holder.kernelPlan.length !== selected.length) return null;
+    if (holder.kernelPlanSig !== planSignature(params, selected)) return null;
+    return holder.kernelPlan;
+  }
+
+  /** 请求内核出计划；回来后回填 holder.kernelPlan 并调用 onReady 重画。 */
+  function fetchKernelPlan(sectionId, selected, params, holder, toLocal, onReady) {
+    if (!ITB.backend || !ITB.backend.available()) return;
+    var sig = planSignature(params, selected);
+    if (sig === holder.planSig) return;
+    holder.planSig = sig;
+    ITB.backend.plan(sectionId, selected, params).then(function (items) {
+      if (sig !== holder.planSig) return;   // 已经有更新的请求了
+      holder.kernelPlan = toLocal(items, selected);
+      holder.kernelPlanSig = sig;
+      onReady();
+    }, function () {
+      /* 内核不可用就继续用本地结果 */
+    });
+  }
 
   /* ============================================================
      二、改分辨率
@@ -327,6 +351,11 @@ window.ITB = window.ITB || {};
   var resize = {
     id: 'resize',
     els: {},
+
+    // 内核给出的计划；有本地服务时以它为准
+    kernelPlan: null,
+    planSig: '',
+    kernelPlanSig: '',
 
     mode: function () {
       var list = document.querySelectorAll('input[name="rs-mode"]');
@@ -349,6 +378,40 @@ window.ITB = window.ITB || {};
         percent: mode === 'percent' ? value : 0,
         allowUpscale: e.upscale.checked
       };
+    },
+
+    /** 本地兜底：内核不可用时自己算目标尺寸。 */
+    localPlan: function (selected, p) {
+      return selected.map(function (f) {
+        var t = ITB.transform.computeTarget(f.width, f.height, p);
+        return {
+          size: [t.width, t.height],
+          status: t.unchanged ? 'skip' : 'ok',
+          reason: t.blockedByUpscale ? 'upscale_blocked' : '',
+          changed: !t.unchanged
+        };
+      });
+    },
+
+    /** 内核计划转成本地用的结构。 */
+    toLocalPlan: function (items) {
+      return items.map(function (item) {
+        return {
+          size: item.targetSize || [0, 0],
+          status: item.status,
+          reason: item.reason || '',
+          changed: !!item.changed
+        };
+      });
+    },
+
+    currentPlan: function (selected, p) {
+      return currentKernelPlan(resize, selected, p) || resize.localPlan(selected, p);
+    },
+
+    requestKernelPlan: function (selected) {
+      fetchKernelPlan('resize', selected, resize.params(), resize,
+        resize.toLocalPlan, function () { resize.refresh(); });
     },
 
     init: function (onChange) {
@@ -431,39 +494,51 @@ window.ITB = window.ITB || {};
         return;
       }
 
-      var t = ITB.transform.computeTarget(sample.width, sample.height, p);
+      var plan = resize.currentPlan(selected, p);
+      var sampleIndex = selected.indexOf(sample);
+      if (sampleIndex < 0) sampleIndex = 0;
+      var sItem = plan[sampleIndex] ||
+        { size: [sample.width, sample.height], status: 'ok', reason: '' };
+      var sSize = sItem.size || [sample.width, sample.height];
+      var blocked = sItem.reason === 'upscale_blocked';
+      var unchanged = sItem.status === 'skip';
 
       var lines = [];
       lines.push('以「' + sample.name + '」为例：' + sample.width + ' × ' + sample.height +
-        '  →  ' + t.width + ' × ' + t.height);
-      if (t.blockedByUpscale) {
+        '  →  ' + sSize[0] + ' × ' + sSize[1]);
+      if (blocked) {
         lines.push('⚠ 目标比原图大，已按「禁止放大」保持原尺寸。要放大请勾上上面的选项。');
       }
-      if (t.unchanged) {
+      if (unchanged && !blocked) {
         lines.push('尺寸和目标一致，图片不会被重新编码。');
       }
 
       // 统计尺寸实际发生变化的图片数量
       var willShrink = 0;
       var willSkip = 0;
-      var up = 0;
-      var sel = ITB.selectedFiles();
-      for (var k = 0; k < sel.length; k++) {
-        if (!sel[k].measured) continue;
-        var tk = ITB.transform.computeTarget(sel[k].width, sel[k].height, p);
-        if (tk.unchanged) willSkip++;
-        else if (tk.blockedByUpscale) { willShrink++; up++; }
-        else if (tk.width > sel[k].width) up++;
-        else willShrink++;
+      var blockedCount = 0;
+      for (var k = 0; k < selected.length; k++) {
+        if (!selected[k].measured) continue;
+        var it = plan[k];
+        if (!it) continue;
+        if (it.status === 'skip') {
+          willSkip++;
+          if (it.reason === 'upscale_blocked') blockedCount++;
+        } else {
+          willShrink++;
+        }
       }
-      lines.push('共 ' + sel.length + ' 张：' + willShrink + ' 张会改变尺寸，' +
-        willSkip + ' 张保持不变' + (up ? '，其中 ' + up + ' 张因为「禁止放大」而没有按目标放大' : '') + '。');
+      lines.push('共 ' + selected.length + ' 张：' + willShrink + ' 张会改变尺寸，' +
+        willSkip + ' 张保持不变' +
+        (blockedCount ? '，其中 ' + blockedCount + ' 张因为「禁止放大」而没有按目标放大' : '') + '。');
 
       e.hint.textContent = lines.join(' ');
       e.status.textContent = '按' + (mode === 'percent' ? '百分比' : (mode === 'height' ? '高度' : '宽度')) +
         '输出，打包为 ZIP（不改文件名）。';
-      e.status.className = t.blockedByUpscale ? 'run-status is-warn' : 'run-status';
+      e.status.className = blocked ? 'run-status is-warn' : 'run-status';
       e.run.disabled = ITB.state.busy;
+
+      resize.requestKernelPlan(selected);
     }
   };
 
@@ -481,6 +556,11 @@ window.ITB = window.ITB || {};
     id: 'format',
     els: {},
     current: 'jpeg',
+
+    // 内核给出的计划；有本地服务时以它为准
+    kernelPlan: null,
+    planSig: '',
+    kernelPlanSig: '',
 
     init: function (onChange) {
       var e = format.els = {
@@ -520,6 +600,47 @@ window.ITB = window.ITB || {};
       };
     },
 
+    /** 传给 /api/plan 的参数：再加上是否改后缀 */
+    planParams: function () {
+      var p = format.params();
+      // 注意：这个勾选框勾上 = 自动改后缀（名字叫 keepExt 是历史包袱）
+      p.changeExt = !!(format.els.keepExt && format.els.keepExt.checked);
+      return p;
+    },
+
+    /** 本地兜底计划：只能按 MIME 猜源格式，输出名不变。 */
+    localPlan: function (selected) {
+      return selected.map(function (f) {
+        return {
+          target: f.name,
+          format: ITB.transform.formatFromMime(f.file.type) || '',
+          status: 'ok',
+          reason: ''
+        };
+      });
+    },
+
+    /** 内核计划转成本地用的结构。 */
+    toLocalPlan: function (items) {
+      return items.map(function (item) {
+        return {
+          target: item.target,
+          format: item.format || '',
+          status: item.status,
+          reason: item.reason || ''
+        };
+      });
+    },
+
+    currentPlan: function (selected, planParams) {
+      return currentKernelPlan(format, selected, planParams) || format.localPlan(selected);
+    },
+
+    requestKernelPlan: function (selected) {
+      fetchKernelPlan('format', selected, format.planParams(), format,
+        format.toLocalPlan, function () { format.refresh(); });
+    },
+
     refresh: function () {
       var e = format.els;
       var selected = ITB.selectedFiles();
@@ -545,10 +666,15 @@ window.ITB = window.ITB || {};
         e.hint.textContent = '数值越低体积越小。WebP 支持透明，不需要垫白底。';
       }
 
+      var planParams = format.planParams();
+      var plan = format.currentPlan(selected, planParams);
+
       var sameCount = 0;
+      var problems = 0;
       for (var k = 0; k < selected.length; k++) {
-        var src = ITB.transform.formatFromMime(selected[k].file.type);
-        if (src === format.current) sameCount++;
+        if (plan[k] && plan[k].format === format.current) sameCount++;
+        if (plan[k] && plan[k].status && plan[k].status !== 'ok' &&
+            plan[k].status !== 'skip') problems++;
       }
 
       if (!selected.length) {
@@ -560,14 +686,17 @@ window.ITB = window.ITB || {};
           '，打包为 ZIP。';
         if (sameCount) msg += ' 其中 ' + sameCount + ' 张本来就是 ' + label + '，会重新编码一遍。';
         if (e.keepExt.checked) msg += ' 后缀会改成 ' + ext + '。';
+        if (problems) msg += ' ⚠ 其中 ' + problems + ' 张可能无法处理。';
         e.status.textContent = msg;
-        e.status.className = 'run-status';
+        e.status.className = problems ? 'run-status is-warn' : 'run-status';
       }
 
       e.run.disabled = ITB.state.busy || !selected.length;
 
       /* 同步刷新文件池中显示的目标后缀 */
       ITB.app.renderPool();
+
+      format.requestKernelPlan(selected);
     }
   };
 
@@ -578,6 +707,11 @@ window.ITB = window.ITB || {};
   var pdf = {
     id: 'pdf',
     els: {},
+
+    // 内核给出的计划；有本地服务时以它为准
+    kernelPlan: null,
+    planSig: '',
+    kernelPlanSig: '',
 
     init: function (onChange) {
       var e = pdf.els = {
@@ -640,6 +774,62 @@ window.ITB = window.ITB || {};
       return pdf.stampOn() ? base + '_' + U.dateStamp() + '.pdf' : base + '.pdf';
     },
 
+    /** 传给 /api/plan 的参数 */
+    planParams: function () {
+      return { uniformWidth: pdf.uniformOn() };
+    },
+
+    /** 本地兜底计划：内核不可用时自己算每页尺寸。 */
+    localPlan: function (selected, uniform) {
+      var maxW = 0;
+      var k;
+      if (uniform) {
+        for (k = 0; k < selected.length; k++) {
+          if (selected[k].measured && selected[k].width > maxW) maxW = selected[k].width;
+        }
+      }
+      return selected.map(function (f) {
+        if (!f.measured || !f.width || !f.height) {
+          return { pageSize: null, status: 'ok' };
+        }
+        if (!uniform || !maxW) {
+          return { pageSize: [f.width, f.height], status: 'ok' };
+        }
+        return {
+          pageSize: [
+            maxW,
+            Math.max(1, Math.round(f.height * (maxW / f.width)))
+          ],
+          status: 'ok'
+        };
+      });
+    },
+
+    /** 内核计划转成本地用的结构；页宽高取整。 */
+    toLocalPlan: function (items) {
+      return items.map(function (item) {
+        return {
+          pageSize: item.pageSize
+            ? [
+                Math.round(item.pageSize[0]),
+                Math.max(1, Math.round(item.pageSize[1]))
+              ]
+            : null,
+          status: item.status
+        };
+      });
+    },
+
+    currentPlan: function (selected, params) {
+      return currentKernelPlan(pdf, selected, params) ||
+        pdf.localPlan(selected, pdf.uniformOn());
+    },
+
+    requestKernelPlan: function (selected) {
+      fetchKernelPlan('pdf', selected, pdf.planParams(), pdf,
+        pdf.toLocalPlan, function () { pdf.refresh(); });
+    },
+
     refresh: function () {
       var e = pdf.els;
       var selected = ITB.selectedFiles();
@@ -665,22 +855,32 @@ window.ITB = window.ITB || {};
       /* 启用统一宽度时，先求最宽一张的宽度，各页按该宽度等比折算。
          与 pdfBuild.build() 采用同一算法，避免预览与实际产物不一致。 */
       var uniform = pdf.uniformOn();
+      var planParams = pdf.planParams();
+      var plan = pdf.currentPlan(selected, planParams);
       var maxW = 0;
       var k;
       if (uniform) {
         for (k = 0; k < selected.length; k++) {
-          if (selected[k].measured && selected[k].width > maxW) maxW = selected[k].width;
+          if (!selected[k].measured) continue;
+          var it = plan[k];
+          if (it && it.pageSize && it.pageSize[0] > maxW) maxW = it.pageSize[0];
+        }
+        if (!maxW) {
+          for (k = 0; k < selected.length; k++) {
+            if (selected[k].measured && selected[k].width > maxW) maxW = selected[k].width;
+          }
         }
       }
 
-      /* 各页最终的 pt 尺寸。宽高采用同一比例，因此不会变形。 */
-      function finalSize(f) {
+      /* 各页最终的 pt 尺寸，来自内核计划。 */
+      function finalSize(index) {
+        var f = selected[index];
         if (!f.measured || !f.width || !f.height) return null;
-        if (!uniform || !maxW) return { width: f.width, height: f.height };
-        return {
-          width: maxW,
-          height: Math.max(1, Math.round(f.height * (maxW / f.width)))
-        };
+        var it = plan[index];
+        if (it && it.pageSize) {
+          return { width: it.pageSize[0], height: it.pageSize[1] };
+        }
+        return null;
       }
 
       e.summary.textContent = '共 ' + selected.length + ' 页，按左栏顺序排列：' +
@@ -694,7 +894,7 @@ window.ITB = window.ITB || {};
         U.el('span', { cls: 'page-idx', text: String(i + 1), parent: row });
         U.el('span', { cls: 'page-name', text: f.name, parent: row });
 
-        var size = finalSize(f);
+        var size = finalSize(i);
         U.el('span', {
           cls: 'page-size',
           text: size ? (size.width + '×' + size.height + ' pt')
@@ -709,7 +909,7 @@ window.ITB = window.ITB || {};
       // 体积粗估：JPEG 0.92 约每像素 0.5 字节，按最终尺寸计算
       var pixels = 0;
       for (k = 0; k < selected.length; k++) {
-        var sz = finalSize(selected[k]);
+        var sz = finalSize(k);
         if (sz) pixels += sz.width * sz.height;
       }
       var est = Math.round(pixels * 0.5);
@@ -726,8 +926,9 @@ window.ITB = window.ITB || {};
           var down = 0;
           for (k = 0; k < selected.length; k++) {
             if (!selected[k].measured) continue;
-            if (selected[k].width < maxW) up++;
-            else if (selected[k].width > maxW) down++;
+            var pageW = (plan[k] && plan[k].pageSize) ? plan[k].pageSize[0] : maxW;
+            if (selected[k].width < pageW) up++;
+            else if (selected[k].width > pageW) down++;
           }
           e.uniformHint.textContent = '统一宽度 ' + maxW + ' pt：' +
             (up ? up + ' 张窄图会等比放大' : '没有需要放大的图') +
@@ -742,6 +943,8 @@ window.ITB = window.ITB || {};
           : '。页面尺寸 = 原图像素尺寸（1px = 1pt）。');
       e.status.className = 'run-status';
       e.run.disabled = ITB.state.busy;
+
+      pdf.requestKernelPlan(selected);
     }
   };
 

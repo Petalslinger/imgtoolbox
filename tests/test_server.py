@@ -180,6 +180,118 @@ class ServerTestCase(unittest.TestCase):
         statuses = {item["status"] for item in body["plan"]}
         self.assertIn("conflict", statuses)
 
+    def test_plan_resize_returns_target_sizes_and_blocks_upscale(self) -> None:
+        status, body = self._json(
+            "/api/plan",
+            {
+                "section": "resize",
+                "params": {"mode": "width", "width": 200,
+                           "allowUpscale": False},
+                "files": [
+                    {"name": "big.jpg", "width": 400, "height": 200},
+                    {"name": "small.jpg", "width": 100, "height": 100},
+                ],
+            },
+            "POST",
+        )
+        self.assertEqual(status, 200, body)
+        plan = body["plan"]
+        self.assertEqual(plan[0]["targetSize"], [200, 100])
+        self.assertEqual(plan[0]["status"], "ok")
+        self.assertTrue(plan[0]["changed"])
+        self.assertEqual(plan[1]["targetSize"], [100, 100])
+        self.assertEqual(plan[1]["status"], "skip")
+        self.assertEqual(plan[1]["reason"], "upscale_blocked")
+        self.assertFalse(plan[1]["changed"])
+
+    def test_plan_resize_allows_upscale_when_asked(self) -> None:
+        status, body = self._json(
+            "/api/plan",
+            {
+                "section": "resize",
+                "params": {"mode": "width", "width": 200,
+                           "allowUpscale": True},
+                "files": [{"name": "small.jpg", "width": 100, "height": 100}],
+            },
+            "POST",
+        )
+        self.assertEqual(status, 200, body)
+        item = body["plan"][0]
+        self.assertEqual(item["targetSize"], [200, 200])
+        self.assertEqual(item["status"], "ok")
+
+    def test_plan_format_returns_target_names_and_source_format(self) -> None:
+        files = [
+            {"name": "a.png", "width": 100, "height": 80},
+            {"name": "b.jpg", "width": 100, "height": 80},
+        ]
+        status, body = self._json(
+            "/api/plan",
+            {
+                "section": "format",
+                "params": {"format": "jpeg", "quality": 0.9,
+                           "changeExt": True},
+                "files": files,
+            },
+            "POST",
+        )
+        self.assertEqual(status, 200, body)
+        plan = body["plan"]
+        self.assertEqual([item["target"] for item in plan], ["a.jpg", "b.jpg"])
+        self.assertEqual([item["format"] for item in plan], ["png", "jpeg"])
+
+        status, body = self._json(
+            "/api/plan",
+            {
+                "section": "format",
+                "params": {"format": "jpeg", "quality": 0.9,
+                           "changeExt": False},
+                "files": files,
+            },
+            "POST",
+        )
+        self.assertEqual(status, 200, body)
+        self.assertEqual(
+            [item["target"] for item in body["plan"]],
+            ["a.png", "b.jpg"])
+
+    def test_plan_pdf_returns_page_sizes(self) -> None:
+        files = [
+            {"name": "big.jpg", "width": 400, "height": 200},
+            {"name": "small.jpg", "width": 200, "height": 100},
+        ]
+        status, body = self._json(
+            "/api/plan",
+            {"section": "pdf", "params": {"uniformWidth": True},
+             "files": files},
+            "POST",
+        )
+        self.assertEqual(status, 200, body)
+        self.assertEqual(
+            [item["pageSize"] for item in body["plan"]],
+            [[400, 200], [400, 200]])
+
+        status, body = self._json(
+            "/api/plan",
+            {"section": "pdf", "params": {"uniformWidth": False},
+             "files": files},
+            "POST",
+        )
+        self.assertEqual(status, 200, body)
+        self.assertEqual(
+            [item["pageSize"] for item in body["plan"]],
+            [[400, 200], [200, 100]])
+
+    def test_plan_rejects_unknown_section(self) -> None:
+        status, body = self._json(
+            "/api/plan",
+            {"section": "nope", "params": {},
+             "files": [{"name": "a.jpg"}]},
+            "POST",
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("error", body)
+
     def test_output_root_writes_files_to_disk(self) -> None:
         # 桌面模式：结果直接写回磁盘，并保留导入时的相对目录
         out = self.server.store.root / "out"
