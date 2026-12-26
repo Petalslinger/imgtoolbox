@@ -33,9 +33,11 @@
 ## 进度
 
 - `feature/undo`：**已合并进 main**（squash，提交 5e5099f）。
-- `feature/spec-vectors`：**进行中** —— 已写出 [`docs/SPEC.md`](SPEC.md)、
+- `feature/spec-vectors`：**已完成** —— 已写出 [`docs/SPEC.md`](SPEC.md)、
   [`docs/DIVERGENCES.md`](DIVERGENCES.md) 与 `tests/vectors/` 共享测试向量，
   两端各跑一遍，结果不一致立刻暴露。
+- `feature/web-rename-rules`：**进行中** —— 网页端补上 ④ 自定义名单 /
+  文件夹名 / 页码补零，两端由共享向量校验一致。
 - 其余分支尚未开始。
 
 ## 建议的合并顺序

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import unittest
@@ -15,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+import imgtoolbox_core as core  # noqa: E402
 from imgtoolbox_core import apply_rename_rules  # noqa: E402
 from imgtoolbox_server import rename_rule_from  # noqa: E402
 
@@ -29,6 +31,34 @@ def load_cases() -> list[dict]:
     return cases
 
 
+def input_name_and_dir(item) -> tuple[str, str]:
+    """向量里的输入可以是字符串，也可以是 {name, dir} 对象。"""
+    if isinstance(item, dict):
+        return str(item.get("name", "")), str(item.get("dir", ""))
+    return str(item), ""
+
+
+def apply_python(case: dict) -> list:
+    """按向量算一遍 Python 端的结果。"""
+    params = case.get("params", {})
+    rule = rename_rule_from(params)
+    inputs = case["inputs"]
+    total = len(inputs)
+    if not case.get("fullName"):
+        return [
+            apply_rename_rules(name, index, total, rule)
+            for index, name in enumerate(inputs)
+        ]
+    out = []
+    for index, item in enumerate(inputs):
+        name, folder = input_name_and_dir(item)
+        stem, suffix = os.path.splitext(name)
+        out.append(
+            core.compute_rename_name(stem, suffix, folder, index, total, rule)
+        )
+    return out
+
+
 class VectorTests(unittest.TestCase):
     def test_python_matches_every_python_vector(self) -> None:
         cases = load_cases()
@@ -37,13 +67,13 @@ class VectorTests(unittest.TestCase):
         for case in cases:
             if "python" not in case.get("impls", []):
                 continue
-            rule = rename_rule_from(case.get("params", {}))
-            inputs = case["inputs"]
-            total = len(inputs)
-            got = [
-                apply_rename_rules(name, index, total, rule)
-                for index, name in enumerate(inputs)
-            ]
+            got = apply_python(case)
+            if case.get("expectError"):
+                self.assertTrue(
+                    any(value is None for value in got),
+                    f"用例 {case['id']}（{case.get('desc', '')}）"
+                    "本应报错却没有")
+                continue
             self.assertEqual(
                 got, case["expect"],
                 f"用例 {case['id']}（{case.get('desc', '')}）结果不符")
@@ -71,6 +101,8 @@ class VectorTests(unittest.TestCase):
             self.assertIn("impls", case)
             self.assertIn("params", case)
             self.assertIn("inputs", case)
+            if case.get("expectError"):
+                continue
             self.assertIn("expect", case)
             self.assertEqual(len(case["inputs"]), len(case["expect"]))
             self.assertTrue(

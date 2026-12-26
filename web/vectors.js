@@ -3,8 +3,8 @@
  */
 window.ITB_VECTORS = {
   "rename_cases": {
-    "version": 1,
-    "description": "重命名规则的共享测试向量：两端必须给出同样的结果。params 用的是前后端通信的字段名；inputs/expect 是不含后缀的主名。",
+    "version": 2,
+    "description": "重命名规则的共享测试向量：两端必须给出同样的结果。params 用的是前后端通信的字段名；inputs/expect 默认是不含后缀的主名，fullName 为 true 时是完整文件名。inputs 可以是字符串，也可以是 {name, dir} 对象（dir 用于「用文件夹名」规则）。",
     "cases": [
       {
         "id": "no-rules",
@@ -255,6 +255,249 @@ window.ITB_VECTORS = {
         "expect": [
           "x_P_001-01",
           "x_P_002-02"
+        ]
+      },
+      {
+        "id": "custom-name-single",
+        "desc": "④自定义名单只写一行，所有图片用同一个主名，各自保留后缀",
+        "impls": [
+          "python",
+          "web"
+        ],
+        "fullName": true,
+        "params": {
+          "customOn": true,
+          "customNames": [
+            "统一名"
+          ]
+        },
+        "inputs": [
+          {
+            "name": "a.png"
+          },
+          {
+            "name": "b.jpg"
+          }
+        ],
+        "expect": [
+          "统一名.png",
+          "统一名.jpg"
+        ]
+      },
+      {
+        "id": "custom-name-per-file",
+        "desc": "④自定义名单逐行对应",
+        "impls": [
+          "python",
+          "web"
+        ],
+        "fullName": true,
+        "params": {
+          "customOn": true,
+          "customNames": [
+            "一",
+            "二"
+          ]
+        },
+        "inputs": [
+          {
+            "name": "a.png"
+          },
+          {
+            "name": "b.png"
+          }
+        ],
+        "expect": [
+          "一.png",
+          "二.png"
+        ]
+      },
+      {
+        "id": "custom-name-with-suffix",
+        "desc": "④自定义名字里写了后缀就以它为准",
+        "impls": [
+          "python",
+          "web"
+        ],
+        "fullName": true,
+        "params": {
+          "customOn": true,
+          "customNames": [
+            "封面.jpg"
+          ]
+        },
+        "inputs": [
+          {
+            "name": "a.png"
+          }
+        ],
+        "expect": [
+          "封面.jpg"
+        ]
+      },
+      {
+        "id": "custom-name-plus-prefix",
+        "desc": "④自定义名单的结果仍然叠加 ②加前缀",
+        "impls": [
+          "python",
+          "web"
+        ],
+        "fullName": true,
+        "params": {
+          "customOn": true,
+          "customNames": [
+            "一"
+          ],
+          "prefixOn": true,
+          "prefix": "p_"
+        },
+        "inputs": [
+          {
+            "name": "a.png"
+          }
+        ],
+        "expect": [
+          "p_一.png"
+        ]
+      },
+      {
+        "id": "custom-name-not-enough",
+        "desc": "④自定义名单写了多行但行数少于图片数时应当报错（只写 1 行则是统一应用）",
+        "impls": [
+          "python",
+          "web"
+        ],
+        "fullName": true,
+        "expectError": true,
+        "params": {
+          "customOn": true,
+          "customNames": [
+            "一",
+            "二"
+          ]
+        },
+        "inputs": [
+          {
+            "name": "a.png"
+          },
+          {
+            "name": "b.png"
+          },
+          {
+            "name": "c.png"
+          }
+        ]
+      },
+      {
+        "id": "folder-name",
+        "desc": "④用所在文件夹的名字当文件名",
+        "impls": [
+          "python",
+          "web"
+        ],
+        "fullName": true,
+        "params": {
+          "folderNameOn": true
+        },
+        "inputs": [
+          {
+            "name": "a.png",
+            "dir": "相册"
+          },
+          {
+            "name": "b.png",
+            "dir": "子目录"
+          }
+        ],
+        "expect": [
+          "相册.png",
+          "子目录.png"
+        ]
+      },
+      {
+        "id": "folder-name-plus-number",
+        "desc": "④文件夹名仍然叠加 ③重新编号",
+        "impls": [
+          "python",
+          "web"
+        ],
+        "fullName": true,
+        "params": {
+          "folderNameOn": true,
+          "numberOn": true,
+          "startAt": 1,
+          "stepBy": 1,
+          "padTo": 3,
+          "numberPos": "suffix",
+          "numberSep": "_"
+        },
+        "inputs": [
+          {
+            "name": "a.png",
+            "dir": "相册"
+          }
+        ],
+        "expect": [
+          "相册_001.png"
+        ]
+      },
+      {
+        "id": "page-pad",
+        "desc": "④页码补零：只补末尾 1-2 位页码，版本号不动",
+        "impls": [
+          "python",
+          "web"
+        ],
+        "fullName": true,
+        "params": {
+          "pagePadOn": true
+        },
+        "inputs": [
+          {
+            "name": "12345_p1.jpg"
+          },
+          {
+            "name": "12345_p10.jpg"
+          },
+          {
+            "name": "12345_p100.jpg"
+          },
+          {
+            "name": "v1.2.jpg"
+          },
+          {
+            "name": "photo1.jpg"
+          }
+        ],
+        "expect": [
+          "12345_p001.jpg",
+          "12345_p010.jpg",
+          "12345_p100.jpg",
+          "v1.2.jpg",
+          "photo1.jpg"
+        ]
+      },
+      {
+        "id": "page-pad-wins",
+        "desc": "④页码补零优先级最高，①②③ 整体停用",
+        "impls": [
+          "python",
+          "web"
+        ],
+        "fullName": true,
+        "params": {
+          "pagePadOn": true,
+          "prefixOn": true,
+          "prefix": "x_",
+          "numberOn": true
+        },
+        "inputs": [
+          {
+            "name": "p1.jpg"
+          }
+        ],
+        "expect": [
+          "p001.jpg"
         ]
       }
     ]

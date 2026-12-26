@@ -30,18 +30,38 @@ for (const file of Object.keys(vectors)) {
       console.log('SKIP  ' + testCase.id + '  （网页端尚未实现）');
       continue;
     }
-    const got = global.window.ITB.rename.mapNames(
-      testCase.inputs, testCase.params || {});
-    const want = testCase.expect;
-    const same = got.length === want.length &&
-      got.every((value, index) => value === want[index]);
+    let got;
+    if (testCase.fullName) {
+      got = (testCase.inputs || []).map(function (item, index) {
+        const name = typeof item === 'string' ? item : (item.name || '');
+        const dir = typeof item === 'string' ? '' : (item.dir || '');
+        return global.window.ITB.rename.applyName(
+          name, index, testCase.inputs.length, testCase.params || {}, dir);
+      });
+    } else {
+      got = global.window.ITB.rename.mapNames(
+        testCase.inputs, testCase.params || {});
+    }
+    let same;
+    if (testCase.expectError) {
+      // 期望报错：结果里应当有空位
+      same = got.some(function (value) {
+        return value === null || value === undefined;
+      });
+    } else {
+      const want = testCase.expect;
+      same = got.length === want.length &&
+        got.every((value, index) => value === want[index]);
+    }
     if (same) {
       passed++;
       console.log('PASS  ' + testCase.id);
     } else {
       failed++;
       console.log('FAIL  ' + testCase.id + '  — ' + (testCase.desc || ''));
-      console.log('      期望: ' + JSON.stringify(want));
+      if (!testCase.expectError) {
+        console.log('      期望: ' + JSON.stringify(testCase.expect));
+      }
       console.log('      实际: ' + JSON.stringify(got));
     }
   }

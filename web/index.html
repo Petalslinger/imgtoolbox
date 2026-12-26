@@ -193,6 +193,25 @@
               <p class="sec-hint" id="rn-number-preview"></p>
             </div>
           </div>
+
+          <div class="rule">
+            <label class="check-inline rule-head">
+              <input type="checkbox" id="rn-custom-on">
+              <span class="rule-name">④ 自定义重命名 / 文件夹名 / 页码补零</span>
+            </label>
+            <div class="rule-body">
+              <label class="field">
+                <span class="field-label">自定义名单（一行一个名字；只写一行 = 全部用这个名字）</span>
+                <textarea id="rn-custom-names" class="input input-area" rows="4"
+                  placeholder="例如：&#10;封面&#10;内页"></textarea>
+              </label>
+              <div class="radio-row">
+                <label class="radio-pill"><input type="checkbox" id="rn-folder-name"><span>直接用所在文件夹的名字</span></label>
+                <label class="radio-pill"><input type="checkbox" id="rn-page-pad"><span>页码补零（p1 → p001）</span></label>
+              </div>
+              <p class="sec-hint" id="rn-custom-hint"></p>
+            </div>
+          </div>
         </div>
 
         <div class="sec">

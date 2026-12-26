@@ -23,6 +23,23 @@ window.ITB = window.ITB || {};
      一、批量重命名
      ============================================================ */
 
+  /* ④ 自定义名单：按行拆，去掉空行（与桌面版一致） */
+  function customNameLines() {
+    var text = (shell.els.customNames && shell.els.customNames.value) || '';
+    return text.split('\n').map(function (line) {
+      return line.trim();
+    }).filter(function (line) {
+      return line.length > 0;
+    });
+  }
+
+  /* 文件所在文件夹的名字：取导入时记录的相对路径最后一段 */
+  function folderNameOf(file) {
+    var rel = (file && file.relPath) || '';
+    var slash = rel.lastIndexOf('/');
+    return slash >= 0 ? rel.slice(slash + 1) : '';
+  }
+
   var shell = {
     id: 'shell',
     els: {},
@@ -45,7 +62,12 @@ window.ITB = window.ITB || {};
         padTo: parseInt(e.pad.value, 10) || 3,
         numberOrder: e.order.value,
         numberPos: e.pos.value,
-        numberSep: e.sep.value
+        numberSep: e.sep.value,
+
+        customOn: e.customOn.checked,
+        customNames: customNameLines(),
+        folderNameOn: e.folderName.checked,
+        pagePadOn: e.pagePad.checked
       };
     },
 
@@ -66,7 +88,13 @@ window.ITB = window.ITB || {};
         pos: U.$('rn-pos'),
         order: U.$('rn-order'),
 
+        customOn: U.$('rn-custom-on'),
+        customNames: U.$('rn-custom-names'),
+        folderName: U.$('rn-folder-name'),
+        pagePad: U.$('rn-page-pad'),
+
         numberPreview: U.$('rn-number-preview'),
+        customHint: U.$('rn-custom-hint'),
         summary: U.$('rn-summary'),
         preview: U.$('rn-preview'),
         status: U.$('rn-status'),
@@ -76,7 +104,8 @@ window.ITB = window.ITB || {};
       var inputs = document.querySelectorAll(
         '#rn-replace-on, #rn-find, #rn-replace, #rn-regex, #rn-case, ' +
         '#rn-prefix-on, #rn-prefix, #rn-number-on, #rn-start, #rn-step, ' +
-        '#rn-pad, #rn-sep, #rn-pos, #rn-order');
+        '#rn-pad, #rn-sep, #rn-pos, #rn-order, ' +
+        '#rn-custom-on, #rn-custom-names, #rn-folder-name, #rn-page-pad');
       for (var i = 0; i < inputs.length; i++) {
         inputs[i].addEventListener('input', onChange);
         inputs[i].addEventListener('change', onChange);
@@ -90,19 +119,18 @@ window.ITB = window.ITB || {};
     plan: function () {
       var selected = ITB.selectedFiles();
       var p = shell.params();
-      var bases = selected.map(function (f) { return U.splitExt(f.name).base; });
-      var newBases = ITB.rename.mapNames(bases, p);
 
       var out = [];
       for (var i = 0; i < selected.length; i++) {
         var f = selected[i];
-        var ext = U.splitExt(f.name).ext;
-        var finalName = U.joinName(newBases[i], ext);
+        var name = ITB.rename.applyName(
+          f.name, i, selected.length, p, folderNameOf(f));
         out.push({
           file: f,
           originalName: f.name,
-          finalName: finalName,
-          changed: finalName !== f.name
+          finalName: name === null ? '' : name,
+          failed: name === null,
+          changed: name !== null && name !== f.name
         });
       }
       return out;
@@ -111,7 +139,9 @@ window.ITB = window.ITB || {};
     refresh: function () {
       var e = shell.els;
       var selected = ITB.selectedFiles();
-      var anyRule = e.replaceOn.checked || e.prefixOn.checked || e.numberOn.checked;
+      var anyRule = e.replaceOn.checked || e.prefixOn.checked ||
+        e.numberOn.checked || e.customOn.checked ||
+        e.folderName.checked || e.pagePad.checked;
 
       // 编号示意
       if (e.numberOn.checked) {
@@ -127,14 +157,44 @@ window.ITB = window.ITB || {};
         e.numberPreview.textContent = '勾选后才能填编号参数。';
       }
 
+      /* ④ 提示 */
+      var customLines = customNameLines();
+      if (e.pagePad.checked) {
+        e.customHint.textContent =
+          '页码补零：只把末尾 1–2 位数字补到 3 位（p1 → p001），①–③ 停用。';
+      } else if (e.folderName.checked) {
+        e.customHint.textContent =
+          '用所在文件夹的名字当文件名；同一文件夹多张时请同时启用 ③ 编号。';
+      } else if (e.customOn.checked) {
+        if (!customLines.length) {
+          e.customHint.textContent =
+            '已启用：请填写名字。1 行 = 统一名称，多行 = 逐行对应。';
+        } else if (customLines.length === 1) {
+          e.customHint.textContent = '1 行统一名称，已选 ' + selected.length +
+            ' 张' + (e.numberOn.checked ? '；③ 编号会叠加。' :
+              '；只写 1 行时请启用 ③ 编号，否则会重名。');
+        } else {
+          e.customHint.textContent = '已填 ' + customLines.length + ' 行，已选 ' +
+            selected.length + ' 张：行数需与图片数相同。';
+        }
+      } else {
+        e.customHint.textContent =
+          '勾选后可使用自定义名单 / 文件夹名 / 页码补零。';
+      }
+
       var plan = shell.plan();
-      var dup = ITB.rename.findDuplicates(plan.map(function (n) { return n.finalName; }));
+      var failed = plan.filter(function (n) { return n.failed; });
+      var dup = ITB.rename.findDuplicates(
+        plan.filter(function (n) { return !n.failed; })
+          .map(function (n) { return n.finalName; }));
       var changed = plan.filter(function (n) { return n.changed; });
 
       /* 预览列表 */
       U.clear(e.preview);
       if (!selected.length) {
         e.summary.textContent = '先勾选要处理的图片。';
+      } else if (failed.length) {
+        e.summary.textContent = '④ 自定义名单的行数与图片数对不上，无法执行。';
       } else if (!anyRule) {
         e.summary.textContent = '还没有启用任何规则，文件名不会改变（ZIP 里还是原名）。';
       } else {
@@ -174,11 +234,14 @@ window.ITB = window.ITB || {};
       }
 
       /* 状态与按钮 */
-      var ok = selected.length > 0 && dup.ok;
+      var ok = selected.length > 0 && dup.ok && !failed.length;
       e.run.disabled = ITB.state.busy || !ok;
 
       if (!selected.length) {
         e.status.textContent = '先勾选要处理的图片。';
+      } else if (failed.length) {
+        e.status.textContent = '④ 自定义名单的行数与图片数对不上，无法执行。';
+        e.status.className = 'run-status is-danger';
       } else if (!dup.ok) {
         e.status.textContent = '有重名，无法执行。';
         e.status.className = 'run-status is-danger';

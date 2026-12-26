@@ -594,13 +594,14 @@ def pad_page_number(stem: str, width: int = 3) -> str:
     return prefix + digits.zfill(max(len(digits), width))
 
 
-def custom_name_for(
-    photo: Photo,
+def custom_name_for_stem(
+    stem: str,
+    suffix: str,
     index: int,
     total: int,
     rule: RenameRule,
 ) -> str | None:
-    """返回自定义重命名后的完整文件名；名字不够用时返回 None。"""
+    """按自定义名单算新文件名；名字不够用时返回 None。"""
     names = rule.custom_names
     if not names:
         return None
@@ -610,8 +611,44 @@ def custom_name_for(
         entry = names[index]
     else:
         return None
-    base, suffix = split_custom_name(entry, photo.path.suffix)
-    return _decorate_rename_base(base, index, total, rule) + suffix
+    base, entry_suffix = split_custom_name(entry, suffix)
+    return _decorate_rename_base(base, index, total, rule) + entry_suffix
+
+
+def custom_name_for(
+    photo: Photo,
+    index: int,
+    total: int,
+    rule: RenameRule,
+) -> str | None:
+    """返回自定义重命名后的完整文件名；名字不够用时返回 None。"""
+    return custom_name_for_stem(
+        photo.path.stem, photo.path.suffix, index, total, rule)
+
+
+def compute_rename_name(
+    stem: str,
+    suffix: str,
+    folder: str,
+    index: int,
+    total: int,
+    rule: RenameRule,
+) -> str | None:
+    """算出第 index 个文件的新文件名（唯一入口）。
+
+    ④ 的优先级：页码补零 > 文件夹名 > 自定义名单 > ①②③。
+    页码补零时不叠加 ②③；其余情况都会叠加。
+    返回 None 表示自定义名单的行数不够用。
+    """
+    if rule.page_pad_on:
+        return pad_page_number(stem) + suffix
+    if rule.folder_name_on:
+        base = _sanitize_component(folder or stem)
+        return _decorate_rename_base(base, index, total, rule) + suffix
+    if rule.custom_on:
+        return custom_name_for_stem(
+            stem, suffix, index, total, rule)
+    return apply_rename_rules(stem, index, total, rule) + suffix
 
 
 def validate_rename_rule(rule: RenameRule) -> list[str]:
@@ -697,25 +734,17 @@ def plan_rename(
 
     for index, photo in enumerate(photos):
         missing_custom = False
-        if rule.page_pad_on:
-            new_name = pad_page_number(photo.path.stem) + photo.path.suffix
-        elif rule.folder_name_on:
-            base = _sanitize_component(
-                photo.path.parent.name or photo.path.stem)
-            new_name = (
-                _decorate_rename_base(base, index, total, rule)
-                + photo.path.suffix)
-        elif rule.custom_on:
-            built = custom_name_for(photo, index, total, rule)
-            if built is None:
-                new_name = ""
-                missing_custom = True
-            else:
-                new_name = built
-        else:
-            new_name = (
-                _rename_base(photo, index, total, rule)
-                + photo.path.suffix)
+        new_name = compute_rename_name(
+            photo.path.stem,
+            photo.path.suffix,
+            photo.path.parent.name,
+            index,
+            total,
+            rule,
+        )
+        if new_name is None:
+            new_name = ""
+            missing_custom = True
         target = _target_dir(photo, in_place, base_dir) / new_name
         item = PlanItem(
             photo=photo,
